@@ -1,0 +1,25 @@
+[package]
+name = "pi_engine"
+version = "2.1.0"
+edition = "2021"
+authors = ["Rohan"]
+description = "Kaggle-tuned high-performance arbitrary-precision Pi calculator (exact, monolithic binary splitting)"
+
+[dependencies]
+malachite = "0.14"
+rayon = "1.10"
+
+[features]
+mimalloc = ["dep:mimalloc"]
+
+[dependencies.mimalloc]
+version = "0.1"
+optional = true
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+strip = "symbols"

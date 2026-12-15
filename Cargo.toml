@@ -1,0 +1,18 @@
+[package]
+name = "pi_engine"
+version = "2.0.0"
+edition = "2021"
+authors = ["Rohan"]
+description = "High-performance standalone arbitrary-precision Pi calculator and digit search engine"
+
+[dependencies]
+malachite = "0.14"
+rayon = "1.10"
+rug = { version = "1.30", default-features = false, features = ["integer", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false

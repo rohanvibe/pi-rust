@@ -1,0 +1,15 @@
+{
+  "id": "maheshkumar79759/pi-rust-3b",
+  "title": "Pi Rust 3B",
+  "code_file": "kaggle_pi.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": ["maheshkumar79759/pi-rust-kaggle"],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

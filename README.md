@@ -1,0 +1,243 @@
+# π Engine (Rust Standalone)
+
+A high-performance, standalone numerical computation and pattern search engine for $\pi$ (Pi). The default engine uses pure-Rust **Malachite** arithmetic; an optional low-memory path uses **Rug/GMP** for large-integer arithmetic.
+
+The project requires no Node.js, npm, or JavaScript. Its default path uses [`malachite`](https://crates.io/crates/malachite) for arbitrary-precision arithmetic. The optional `gmp` command uses [Rug](https://crates.io/crates/rug) with GMP for the Chudnovsky arithmetic, then transfers the result's limbs to Malachite for decimal formatting.
+
+## Computation Pipeline
+
+The engine evaluates the Chudnovsky series using these stages:
+
+1. **Binary splitting** recursively combines ranges of series terms with Rayon. Leaves evaluate blocks of 256 terms, and the final tree omits `P` values on the right spine when they are not needed.
+2. **Integer square root** computes $\lfloor\sqrt{10005 \times 10^{2P}}\rfloor$ with Malachite's `floor_sqrt`. This starts on a separate thread while binary splitting runs.
+3. **Fixed-point division** forms $\lfloor 426880 \times \sqrt{10005 \times 10^{2P}} \times Q / T \rfloor$, using the root `Q` and `T` from the split tree.
+4. **Decimal conversion** converts the resulting integer to base 10. Output can also be streamed to a file with `PI_OUTPUT` to avoid holding the full digit string in memory.
+
+## Project Structure
+
+- `src/arithmetic.rs`: Chudnovsky constants, split-node operations, leaf evaluation, and the size-tiered multiplication gate.
+- `src/gmp_engine.rs`: alternate Chudnovsky binary-splitting engine using Rug/GMP.
+- `src/binary_split.rs`: recursive binary splitting and the 256-term leaf block.
+- `src/sqrt.rs`: integer square root for the Chudnovsky formula.
+- `src/pi.rs`: computation pipeline, fixed-point division, streaming output, and reference-digit verification.
+- `src/radix.rs`: decimal conversion backends and output sinks.
+- `src/search.rs`: pattern search, suffix parsing, context formatting, and Linux RSS tracking.
+- `src/benchmark.rs`: phase timings and performance reporting.
+- `src/main.rs`: CLI parsing and compute, search, and benchmark modes.
+
+---
+
+## Architecture Overview
+
+The codebase is organized into modular Rust components inside `src/`:
+
+- **`src/arithmetic.rs`**: Chudnovsky constants ($A, B, C, D$), `SplitNode` structure, `u128` leaf evaluation for $n \le 10^7$ without heap allocations, sequential / parallel node reduction, and a size-tiered global gate that caps the number of concurrent large FFT multiplications.
+- **`src/binary_split.rs`**: Adaptive multi-threaded divide-and-conquer binary splitting orchestrated using `rayon`.
+- **`src/sqrt.rs`**: High-precision integer square root calculating $\lfloor \sqrt{10005 \times 10^{2P}} \rfloor$ with mathematical invariant testing ($S^2 \le N < (S+1)^2$).
+- **`src/pi.rs`**: Full $\pi$ assembly pipeline with 10 guard digits, high-precision division, radix conversion, and verification against known reference digits.
+- **`src/radix.rs`**: Base-10 radix conversion with four interchangeable backends: Malachite `Display`, parallel divide-and-conquer, sequential divide-and-conquer, and base-10^19 limb extraction.
+- **`src/search.rs`**: Zero-copy pattern search with suffix notation parser (`100K`, `10M`, `1.5B`), context extractors, and Linux resident set size (RSS) memory tracking.
+- **`src/benchmark.rs`**: Stage-by-stage diagnostic profiler reporting term throughput, phase timings, memory usage, and percentage runtime breakdowns.
+- **`src/main.rs`**: Native CLI entry point supporting direct digit calculations, pattern searches, chunked streaming, and benchmark sweeps.
+
+---
+
+## Building
+
+Requires a standard Rust toolchain (Rust 1.75+ or newer with Cargo).
+
+```bash
+cd pi-rust
+cargo build --release
+```
+
+The optimized binary is produced at `pi-rust/target/release/pi_engine`.
+
+Native hardware vectorization (`-C target-cpu=native` for AVX2/FMA) is automatically enabled via `.cargo/config.toml`. Memory allocation uses the system allocator.
+
+---
+
+## Usage & CLI Commands
+
+General form (the `--workers` option can be added to any command):
+
+```text
+pi_engine [--workers N] <command> [arguments]
+```
+
+Digit counts and chunk sizes accept plain numbers or suffixes: `K`, `M`, `B`,
+`T`, or `Qa` (for example, `500K` or `50M`). With no arguments, the program
+computes 1M digits.
+
+### 1. Compute $\pi$ Digits
+Compute decimal digits of $\pi$ and display progress and stage timings:
+
+```bash
+# Compute 10 million digits:
+./target/release/pi_engine 10000000
+
+# Suffix notation (K, M, B) is supported:
+./target/release/pi_engine 10M
+
+# Explicit compute subcommand:
+./target/release/pi_engine compute 50M
+
+# Explicitly select the lower-memory Rug/GMP backend:
+./target/release/pi_engine gmp 50M
+```
+
+### 2. Search for a Pattern
+Search for an exact numeric sequence within calculated digits:
+
+```bash
+# Automatic mode (uses chunks only when an early match is likely):
+./target/release/pi_engine search 79759 10M
+
+# Force single-shot mode:
+./target/release/pi_engine search 79759 10M all
+
+# Chunked mode with incremental tree accumulation and early stopping:
+./target/release/pi_engine search 79759 10M 500K
+
+# Positional shorthand:
+./target/release/pi_engine 79759 10M
+```
+
+Search command forms:
+
+```text
+pi_engine search <pattern> <digits> [chunk]
+pi_engine <pattern> <digits> [chunk]
+```
+
+With no chunk argument, the program estimates the chance of a match before the
+limit. Below 80%, it computes the requested precision once. At or above 80%, it
+chooses a chunk near one expected pattern interval (`10^pattern_length` digits).
+An explicit chunk such as `500K` sets the increment. Use `all`, `single`, or `0`
+as the chunk argument to force one pass. Chunked searches extend the accumulated
+binary-split tree and scan only newly added digits plus a boundary overlap.
+
+### 3. Stage-by-Stage Performance Benchmark
+Run an in-depth breakdown profiling each arithmetic phase independently:
+
+```bash
+./target/release/pi_engine benchmark 10M
+./target/release/pi_engine benchmark 10M 79759
+```
+
+### 4. Worker Thread Override
+By default, the engine reserves 1 core (for the overlapped square-root thread and OS headroom) and uses the remaining cores for worker threads — 3 threads on a 4-core i5-6500T. This benchmarked fastest overall; 4 workers was slightly slower at 10M and used more RAM. You can override it with `--workers`:
+
+```bash
+./target/release/pi_engine search 79759 10M --workers 4
+./target/release/pi_engine compute 50M --workers 4
+```
+
+---
+
+## Running the Automated Test Suite
+
+Run the built-in unit tests to verify mathematical correctness:
+
+```bash
+cargo test
+```
+
+Tests include:
+- Verification of the first 50 digits of $\pi$ against standard reference expansion.
+- Verification of the first 300 digits against an independent Machin-formula reference.
+- Equivalence of the full binary-split tree and the root-`P`-eliminated tree.
+- Cross-checking of all three radix-conversion backends on random large values.
+- Verification of integer square root bounds ($S^2 \le N < (S+1)^2$).
+- Zero-copy pattern search offsets and 1-based decimal indexing.
+- Suffix notation parsing and formatting.
+
+---
+
+## Performance
+
+Measured on an Intel Core i5-6500T (4 cores) with 3 worker threads. The low-memory configuration uses 256-term leaves and one large multiply slot:
+
+| Digits | Binary splitting | Square root* | Division | Radix conversion | Total | Peak RSS |
+|:---|---:|---:|---:|---:|---:|---:|
+| 10M | 3.29s | 1.15s | 0.96s | 1.69s | **5.94s** | **371 MB** |
+| 50M | 27.62s | 9.36s | 6.24s | 11.70s | **45.56s** | **1.02 GB** |
+
+*Square root runs in parallel with binary splitting. Timings vary with system load. At 10M, the original 64-term leaf setting measured 7.14s and 385 MB; the latest run with 256-term leaves measured 5.94s and 371 MB (about **17% faster** and **4% lower peak RSS**). Other 256-term runs ranged from 6.05–6.39s and 346–364 MB. At 50M, two large multiply slots measured 44.40s and 1.39 GB; one slot measured 45.56s and 1.02 GB (about **27% lower peak RSS** for a **3% runtime increase**). Every run passed the built-in reference digit check.
+
+### Alternate arithmetic backend: Rug/GMP
+
+`pi_engine gmp <digits>` uses GMP for the Chudnovsky tree, square root, and division. It uses all detected worker cores by default, then hands the result's binary limbs to Malachite for decimal conversion. The stable pure-Rust copy is in `stable/`.
+
+| Digits | Backend | Workers | Observed time | Observed peak RSS |
+|:---|:---|---:|---:|---:|
+| 10M | Malachite | 4 | 5.20s | 406 MB |
+| 10M | Rug/GMP | 4 | 6.78–7.75s | 146–172 MB |
+| 50M | Malachite | 4 | 46.33–47.89s | 1.00–1.02 GB |
+| 50M | Rug/GMP | 4 | 43.15s* | 778 MB* |
+
+The GMP backend lowers peak memory at both sizes. At 10M it used about **60% less memory** but took about **30% longer**. The best 50M run was about **7% faster** and used about **23% less peak memory** than the Malachite runs. *That 50M GMP result is a single low-load run; other runs varied substantially with system load.* Use `gmp` when memory headroom matters and compare locally before choosing it for speed. All runs passed the built-in reference-digit check. GMP is built from its bundled sources through `gmp-mpfr-sys`.
+
+This replaces the previous Dashu-based engine, whose 10M-digit breakdown was roughly 58.8s of stage time (28.69s splitting, 3.63s `isqrt`, 9.77s division, 10.24s radix conversion), an overall speedup of roughly **8.5–11×**.
+
+### Memory optimization (large runs)
+
+Malachite's FFT multiplication allocates a transient scratch buffer that is
+several times the size of the product. At 133M digits a single
+167M×167M-digit multiply briefly needs about **1.5 GB**, and running several
+such multiplies at once multiplies that peak. The engine therefore uses a
+size-tiered gate around large multiplications:
+
+| Tier | Combined operand width | Concurrent slots |
+|:---|---:|---:|
+| Huge (root `Q`, `T × Qr`) | ≥ 1.0 Gbit | 1 (exclusive) |
+| Large | ≥ 0.2 Gbit | 1 by default (`PI_MUL_LARGE_SLOTS=2` favors speed) |
+| Small | < 0.2 Gbit | Full worker parallelism |
+
+Small multiplies are never gated. The tree is also consumed by the division
+stage so the huge `Q` factor is released as soon as the numerator is formed.
+All of this only changes scheduling and lifetimes — the arithmetic and the
+output are unchanged.
+
+Measured on the same i5-6500T with 3 workers:
+
+| Digits | Before (peak RSS / time) | After (peak RSS / time) | RAM / Mdigit |
+|:---|---:|---:|---:|
+| 10M | ~375 MB / ~5.7s | ~371 MB / ~5.9s | 37.1 MB |
+| 50M | ~1.67 GB / ~40s | ~1.02 GB / ~45.6s | ~20 MB |
+| 133M | **4.09 GB / 149.7s** | **2.20 GB / 125.0s** | **16.6 MB** |
+
+At 133M digits that is **≈46% less peak RAM** (30.75 → 16.56 MB per million
+digits) while runtime is slightly *faster* than the original baseline. For an
+even lower-memory run at 50M, `PI_MUL_CONCURRENCY=1` measured 49.37s and
+914 MB RSS; this is about 10% less memory than the default one-slot setting,
+with an 8% runtime cost. The gate is tunable for experiments with `PI_MUL_CONCURRENCY`,
+`PI_MUL_LARGE_SLOTS`, `PI_MUL_LARGE_BITS`, `PI_MUL_HUGE_BITS`, and `PI_MUL_LIMIT_BITS`.
+
+### Radix conversion backends
+
+`src/radix.rs` exposes four interchangeable base-10 converters (selectable with `PI_RADIX`). The default is Malachite's built-in converter:
+
+| `PI_RADIX` | Backend | 10M-digit time |
+|:---|:---|---:|
+| `std` (default) | Malachite `Display` | ~1.5–1.7s |
+| `pdc` | Parallel divide-and-conquer (base 10^19) | ~1.7–1.9s |
+| `limbs` | Base-10^19 limb extraction | ~2.7s |
+| `dc` | Custom precomputed-inverse divide-and-conquer | ~3.6s |
+
+```bash
+PI_RADIX=dc ./target/release/pi_engine compute 10M
+```
+
+---
+
+## Performance Highlights
+
+- **Malachite backend**: pure-Rust arbitrary precision with Toom-Cook, Karatsuba, and NTT/FFT multiplication algorithms, plus a divide-and-conquer integer square root and fast division.
+- **Leaf Evaluation**: 256-term blocks; each $(6n-5)(2n-1)(6n-1)$ leaf factor is evaluated within `u128` registers, eliminating millions of BigInt allocations.
+- **Owned Tree Reduction**: sequential combines consume their child nodes, avoiding large clones.
+- **Root-`P` Elimination**: the final tree skips the one full-size multiplication whose result is never read.
+- **Overlapped Square Root**: the integer square root (which only depends on the requested precision) is computed on a spare core while the binary split tree is being built, hiding its ~1s (10M) / ~7s (50M) cost from the critical path.
+- **Parallel Limb Multiplication**: independent multiplications ($P_l \times P_r$, $Q_l \times Q_r$, $T_l \times Q_r$, $P_l \times T_r$) are dispatched concurrently, with a size-tiered gate limiting the largest ones so their FFT scratch buffers do not stack up in RAM.
+- **Size-Tiered Memory Gate**: the two root products run exclusively, large products one at a time by default, and small products keep worker parallelism. Set `PI_MUL_LARGE_SLOTS=2` to favor runtime.
+- **Zero-Copy Scanning**: pattern search runs directly on decimal string byte buffers without string cloning.
