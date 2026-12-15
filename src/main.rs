@@ -90,6 +90,7 @@ fn extract_workers_flag(args: &mut Vec<String>) -> Option<usize> {
 }
 
 fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
+    arithmetic::relax_large_slots_for_small(digits);
     let terms = ((digits as f64) / 14.181647462725477).ceil() as u64 + 1;
 
     println!("=======================================================");
@@ -209,6 +210,7 @@ fn run_search_mode(
     num_workers: usize,
     cpu_total: usize,
 ) {
+    arithmetic::relax_large_slots_for_small(max_digits);
     if chunk_size < 1 {
         chunk_size = max_digits;
     }
@@ -298,6 +300,19 @@ fn run_search_mode(
             );
         }
 
+        // At very large sizes, spill the accumulated tree to disk while the
+        // next chunk is built (same threshold as in binary splitting), then
+        // merge sequentially on reload — trades a little time for a lower
+        // peak. Below the threshold this is a no-op.
+        let mut spilled_prev: Option<std::path::PathBuf> = None;
+        if accumulated_tree.is_some() && terms_completed >= binary_split::spill_min_terms() {
+            let path = binary_split::spill_path();
+            if arithmetic::spill_node(accumulated_tree.as_ref().unwrap(), &path).is_ok() {
+                accumulated_tree = None;
+                spilled_prev = Some(path);
+            }
+        }
+
         // Sqrt depends only on current_limit, so compute it on a spare core
         // while the new chunk's binary split runs.
         let sqrt_handle = std::thread::spawn(move || {
@@ -314,16 +329,21 @@ fn run_search_mode(
         let _ = io::stdout().flush();
         let t_split_start = Instant::now();
         let new_tree = binary_split_range(terms_completed, terms_needed);
-        accumulated_tree = match accumulated_tree {
-            Some(prev) => {
-                let len = terms_needed;
-                if len > 32768 {
+        accumulated_tree = match (accumulated_tree.take(), spilled_prev) {
+            (Some(prev), _) => {
+                if terms_needed > 32768 {
                     Some(combine_par(&prev, &new_tree))
                 } else {
                     Some(combine_owned(prev, new_tree))
                 }
             }
-            None => Some(new_tree),
+            (None, Some(path)) => {
+                let prev =
+                    arithmetic::load_node(&path).expect("spill reload failed (disk error)");
+                let _ = std::fs::remove_file(&path);
+                Some(combine_owned(prev, new_tree))
+            }
+            (None, None) => Some(new_tree),
         };
         terms_completed = terms_needed;
         let split_sec = t_split_start.elapsed().as_secs_f64();

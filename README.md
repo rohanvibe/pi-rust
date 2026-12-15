@@ -214,6 +214,20 @@ even lower-memory run at 50M, `PI_MUL_CONCURRENCY=1` measured 49.37s and
 with an 8% runtime cost. The gate is tunable for experiments with `PI_MUL_CONCURRENCY`,
 `PI_MUL_LARGE_SLOTS`, `PI_MUL_LARGE_BITS`, `PI_MUL_HUGE_BITS`, and `PI_MUL_LIMIT_BITS`.
 
+For runs of roughly 200M+ digits the trade reverses: a little runtime is exchanged for a
+much lower peak. Subtrees covering at least 14M terms (≈200M digits at the root; deeper
+levels only on proportionally larger runs) spill their left child to a temporary file
+while the right child is computed, then merge sequentially — one product and one
+multiplication scratch live at a time — instead of merging in parallel. Multiplications
+with at least 1.5 Gbit of combined operands (root products at 200M+ digits, and the
+numerator/division stage) are routed to Rug/GMP, whose FFT scratch is far smaller than
+Malachite's at a ~1.5× speed cost. Measured at 200M digits (streamed output,
+byte-identical): peak RSS 3780MB → 2737MB (−28%) for 240.7s → 269.9s (+12%) total.
+Tunable via `PI_SPILL_TERMS` and `PI_GMP_HUGE_BITS`; both default to engaging only at
+≈200M digits and above. Below 200M digits the opposite trade applies: the large-multiply
+gate relaxes to two slots and radix conversion uses the unrestricted parallel converter
+up to ~64M digits (at 50M digits: conversion ~10.2s → ~8.9s, peak ~1.0GB → ~1.46GB).
+
 ### Radix conversion backends
 
 `src/radix.rs` exposes five interchangeable base-10 converters (selectable with `PI_RADIX`). The default is Malachite's built-in converter:

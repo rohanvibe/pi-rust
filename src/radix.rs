@@ -106,7 +106,7 @@ fn write_rec<W: IoWrite>(
     out: &mut W,
 ) -> io::Result<()> {
     if j <= BATCH_LEVEL {
-        let s = convert_par2(n, j, top_j, powers, pad);
+        let s = convert_par2(n, j, top_j, 2, powers, pad);
         return out.write_all(s.as_bytes());
     }
     let (q, r) = n.div_mod(&powers[j - 1]);
@@ -141,6 +141,15 @@ pub fn to_decimal_string(n: &Natural) -> String {
         Ok("pdc2") => to_decimal_string_pdc2(n),
         Ok("dc") => to_decimal_string_dc(n),
         Ok("limbs") => to_decimal_string_limbs(n),
+        // Default policy by size: small inputs use the unrestricted
+        // parallel converter (trades workspace RAM for speed, measured
+        // ~11-20% faster conversion up to ~64M digits); large inputs use
+        // the sequential converter, whose workspace stays bounded at
+        // billion-digit scale. `PI_RADIX=pdc2` selects the bounded
+        // parallel variant explicitly at any size.
+        _ if (4_000_000..=212_000_000).contains(&n.significant_bits()) => {
+            to_decimal_string_pdc2_fast(n)
+        }
         _ => to_decimal_string_std(n),
     }
 }
@@ -337,10 +346,37 @@ pub fn to_decimal_string_pdc2(n: &Natural) -> String {
     if k == 0 {
         return n.to_string();
     }
-    convert_par2(n.clone(), k, k, &vals, false)
+    convert_par2(n.clone(), k, k, 2, &vals, false)
 }
 
-fn convert_par2(n: Natural, j: usize, top_j: usize, powers: &[Natural], pad: bool) -> String {
+/// Unrestricted-parallel variant of [`to_decimal_string_pdc2`]: every
+/// split level runs in parallel (measured ~11% faster conversion at 10M
+/// digits, ~20% at 50M). Concurrent top-level divisions stack their
+/// workspaces, which at 50M digits raised the run peak from ~1.0GB to
+/// ~1.4GB — acceptable at these sizes, so this is the automatic default
+/// for inputs up to ~64M digits (212M bits) where the trade is worthwhile.
+/// Larger inputs use the sequential converter (or the bounded `pdc2` when
+/// explicitly selected), which needs no such workspace headroom.
+pub fn to_decimal_string_pdc2_fast(n: &Natural) -> String {
+    if n == &Natural::ZERO {
+        return "0".to_string();
+    }
+    let vals = powers_until(n);
+    let k = vals.len() - 1;
+    if k == 0 {
+        return n.to_string();
+    }
+    convert_par2(n.clone(), k, k, 0, &vals, false)
+}
+
+fn convert_par2(
+    n: Natural,
+    j: usize,
+    top_j: usize,
+    seq_top: usize,
+    powers: &[Natural],
+    pad: bool,
+) -> String {
     if j <= BASE_LEVEL {
         let s = n.to_string();
         if pad {
@@ -359,18 +395,18 @@ fn convert_par2(n: Natural, j: usize, top_j: usize, powers: &[Natural], pad: boo
 
     let (q, r) = n.div_mod(&powers[j - 1]);
     if !pad && q == Natural::ZERO {
-        return convert_par2(r, j - 1, top_j, powers, false);
+        return convert_par2(r, j - 1, top_j, seq_top, powers, false);
     }
 
-    let (qs, rs) = if j + 2 <= top_j {
+    let (qs, rs) = if j + seq_top <= top_j {
         rayon::join(
-            || convert_par2(q, j - 1, top_j, powers, pad),
-            || convert_par2(r, j - 1, top_j, powers, true),
+            || convert_par2(q, j - 1, top_j, seq_top, powers, pad),
+            || convert_par2(r, j - 1, top_j, seq_top, powers, true),
         )
     } else {
         (
-            convert_par2(q, j - 1, top_j, powers, pad),
-            convert_par2(r, j - 1, top_j, powers, true),
+            convert_par2(q, j - 1, top_j, seq_top, powers, pad),
+            convert_par2(r, j - 1, top_j, seq_top, powers, true),
         )
     };
 
@@ -390,6 +426,7 @@ mod tests {
         assert_eq!(to_decimal_string_limbs(&n), expected, "limbs mismatch");
         assert_eq!(to_decimal_string_pdc(&n), expected, "pdc mismatch");
         assert_eq!(to_decimal_string_pdc2(&n), expected, "pdc2 mismatch");
+        assert_eq!(to_decimal_string_pdc2_fast(&n), expected, "pdc2_fast mismatch");
     }
 
     #[test]

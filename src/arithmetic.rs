@@ -2,6 +2,9 @@ use malachite::integer::Integer;
 use malachite::natural::Natural;
 use malachite::base::num::arithmetic::traits::Pow;
 use malachite::base::num::logic::traits::SignificantBits;
+use malachite::base::num::arithmetic::traits::{Abs, Sign};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 pub const A: i64 = 13591409;
@@ -152,26 +155,127 @@ fn maybe_limit(bits_a: u64, bits_b: u64) -> Option<MulPermit> {
     }
 }
 
+/// Combined operand width at or above which multiplications are routed to
+/// Rug/GMP instead of Malachite. GMP's FFT multiplication uses a much
+/// smaller scratch workspace than Malachite's (whole-run peak at 10M
+/// digits: ~150MB vs ~360MB), at the cost of slower multiplication
+/// (~1.5x measured at 33M-133Mbit operands). The default threshold
+/// (1.5Gbit) engages only for the root multiplications of ≈200M+ digit
+/// runs, where Malachite's scratch becomes the peak-RAM driver; smaller
+/// runs keep the faster Malachite path untouched. Override with
+/// `PI_GMP_HUGE_BITS` (e.g. to test the path at moderate sizes).
+/// Below ~200M output digits, memory is plentiful on target machines, so
+/// trade RAM for speed: allow two concurrent large multiplications
+/// instead of one (measured ~2.5% faster at 50M digits for ~35% higher
+/// peak — worth it only where the peak is far from the ceiling). At
+/// 200M+ digits the conservative one-slot default stands, and the spill
+/// path (see `binary_split`) takes over memory control. No-op when the
+/// user set `PI_MUL_LARGE_SLOTS` explicitly. Must be called before the
+/// first gated multiplication (the gate reads the env var lazily).
+pub(crate) fn relax_large_slots_for_small(digits: usize) {
+    if digits < 200_000_000 && std::env::var_os("PI_MUL_LARGE_SLOTS").is_none() {
+        std::env::set_var("PI_MUL_LARGE_SLOTS", "2");
+    }
+}
+
+fn gmp_huge_bits() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| env_u64("PI_GMP_HUGE_BITS", 1_500_000_000))
+}
+
+fn use_gmp(bits_a: u64, bits_b: u64) -> bool {
+    bits_a.saturating_add(bits_b) >= gmp_huge_bits() && bits_a.min(bits_b) >= 4096
+}
+
+fn mul_nat_gmp(a: &Natural, b: &Natural) -> Natural {
+    use rug::{integer::Order, Complete, Integer as RugInteger};
+    let ga = RugInteger::from_digits(&a.to_limbs_asc(), Order::Lsf);
+    let gb = RugInteger::from_digits(&b.to_limbs_asc(), Order::Lsf);
+    let r = (&ga * &gb).complete();
+    Natural::from_owned_limbs_asc(r.to_digits::<u64>(Order::Lsf))
+}
+
+fn int_abs_nat(a: &Integer) -> Natural {
+    Natural::try_from(a.clone().abs()).expect("abs of Integer is nonnegative")
+}
+
+fn mul_int_nat_gmp(a: &Integer, b: &Natural) -> Integer {
+    let mag = mul_nat_gmp(&int_abs_nat(a), b);
+    let r = Integer::from(mag);
+    if a.sign() == std::cmp::Ordering::Less {
+        -r
+    } else {
+        r
+    }
+}
+
+fn mul_nat_int_gmp(a: &Natural, b: &Integer) -> Integer {
+    let mag = mul_nat_gmp(a, &int_abs_nat(b));
+    let r = Integer::from(mag);
+    if b.sign() == std::cmp::Ordering::Less {
+        -r
+    } else {
+        r
+    }
+}
+
 /// `Natural * Natural` with the large-multiply gate applied.
 #[inline]
-fn mul_nat(a: &Natural, b: &Natural) -> Natural {
-    let _permit = maybe_limit(a.significant_bits(), b.significant_bits());
+pub(crate) fn mul_nat(a: &Natural, b: &Natural) -> Natural {
+    let (ba, bb) = (a.significant_bits(), b.significant_bits());
+    if use_gmp(ba, bb) {
+        return mul_nat_gmp(a, b);
+    }
+    let _permit = maybe_limit(ba, bb);
     a * b
 }
 
 /// `Integer * Natural` with the large-multiply gate applied.
 #[inline]
 fn mul_int_nat(a: &Integer, b: &Natural) -> Integer {
-    let _permit = maybe_limit(a.significant_bits(), b.significant_bits());
+    let (ba, bb) = (a.significant_bits(), b.significant_bits());
+    if use_gmp(ba, bb) {
+        return mul_int_nat_gmp(a, b);
+    }
+    let _permit = maybe_limit(ba, bb);
     a * Integer::from(b)
 }
 
 /// `Natural * Integer` with the large-multiply gate applied.
 #[inline]
 fn mul_nat_int(a: &Natural, b: &Integer) -> Integer {
-    let _permit = maybe_limit(a.significant_bits(), b.significant_bits());
+    let (ba, bb) = (a.significant_bits(), b.significant_bits());
+    if use_gmp(ba, bb) {
+        return mul_nat_int_gmp(a, b);
+    }
+    let _permit = maybe_limit(ba, bb);
     Integer::from(a) * b
 }
+
+/// `numerator / denominator` (truncating, denominator nonzero), routed to
+/// Rug/GMP at the same huge-size threshold as multiplication: at
+/// 200M+ digits the division stage's Malachite workspaces are the peak
+/// RAM driver, and GMP's are smaller. Below the threshold this is plain
+/// Malachite integer division.
+pub(crate) fn div_dispatch(num: &Natural, den: &Integer) -> Integer {
+    let (ba, bb) = (num.significant_bits(), den.significant_bits());
+    if !use_gmp(ba, bb) {
+        return Integer::from(num.clone()) / den;
+    }
+    use rug::{integer::Order, Complete, Integer as RugInteger};
+    let gn = RugInteger::from_digits(&num.to_limbs_asc(), Order::Lsf);
+    let gd = RugInteger::from_digits(&int_abs_nat(den).to_limbs_asc(), Order::Lsf);
+    let q = (&gn / &gd).complete();
+    let mag = Natural::from_owned_limbs_asc(q.to_digits::<u64>(Order::Lsf));
+    let r = Integer::from(mag);
+    if den.sign() == std::cmp::Ordering::Less {
+        -r
+    } else {
+        r
+    }
+}
+
+
 
 #[derive(Clone, Debug)]
 pub struct SplitNode {
@@ -228,12 +332,12 @@ pub fn leaf(a: u64) -> SplitNode {
 #[inline]
 #[allow(dead_code)]
 pub fn combine_owned(left: SplitNode, right: SplitNode) -> SplitNode {
-    let tq = left.t * Integer::from(&right.q);
-    let pt = Integer::from(&left.p) * right.t;
+    let tq = mul_int_nat(&left.t, &right.q);
+    let pt = mul_nat_int(&left.p, &right.t);
     let t = tq + pt;
 
-    let p = left.p * right.p;
-    let q = left.q * right.q;
+    let p = mul_nat(&left.p, &right.p);
+    let q = mul_nat(&left.q, &right.q);
 
     SplitNode { p, q, t }
 }
@@ -317,11 +421,10 @@ pub fn combine_final_par(left: &SplitNode, right: &SplitNode) -> SplitNode {
 pub fn combine_final_owned(left: SplitNode, right: SplitNode) -> SplitNode {
     let SplitNode { p: lp, q: lq, t: lt } = left;
     let SplitNode { q: rq, t: rt, .. } = right;
-    let rq2 = rq.clone();
-    let tq = lt * Integer::from(&rq2);
-    let pt = Integer::from(&lp) * rt;
+    let tq = mul_int_nat(&lt, &rq);
+    let pt = mul_nat_int(&lp, &rt);
     let t = tq + pt;
-    let q = lq * rq;
+    let q = mul_nat(&lq, &rq);
     SplitNode {
         p: Natural::from(1u32),
         q,
@@ -353,4 +456,88 @@ pub fn leaf_block(a: u64, b: u64) -> SplitNode {
         acc.q = acc.q * &term.q;
     }
     acc
+}
+
+/// Serializes a split node (P, Q, T limbs plus T's sign) to `path`
+/// atomically (write to a sibling temp file, then rename), for the
+/// disk-spill path in `binary_split`. Format per `Natural`: u64 LE limb
+/// count followed by that many u64 LE limbs; `T` is preceded by one sign
+/// byte (1 = negative).
+pub fn spill_node(node: &SplitNode, path: &Path) -> io::Result<()> {
+    let tmp_path: PathBuf = {
+        let mut p = path.to_path_buf();
+        p.set_extension("tmp");
+        p
+    };
+    let write = |tmp: &Path| -> io::Result<()> {
+        let file = std::fs::File::create(tmp)?;
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+        write_nat(&mut w, &node.p)?;
+        write_nat(&mut w, &node.q)?;
+        let neg = node.t.sign() == std::cmp::Ordering::Less;
+        w.write_all(&[neg as u8])?;
+        write_nat(&mut w, &int_abs_nat(&node.t))?;
+        w.flush()
+    };
+    write(&tmp_path)?;
+    std::fs::rename(&tmp_path, path)
+}
+
+fn write_nat<W: Write>(w: &mut W, n: &Natural) -> io::Result<()> {
+    let limbs = n.to_limbs_asc();
+    w.write_all(&(limbs.len() as u64).to_le_bytes())?;
+    let mut bytes = Vec::with_capacity(limbs.len() * 8);
+    for limb in &limbs {
+        bytes.extend_from_slice(&limb.to_le_bytes());
+    }
+    w.write_all(&bytes)
+}
+
+/// Inverse of [`spill_node`].
+pub fn load_node(path: &Path) -> io::Result<SplitNode> {
+    let file = std::fs::File::open(path)?;
+    let mut r = BufReader::with_capacity(1 << 20, file);
+    let p = read_nat(&mut r)?;
+    let q = read_nat(&mut r)?;
+    let mut sign = [0u8; 1];
+    r.read_exact(&mut sign)?;
+    let abs = read_nat(&mut r)?;
+    let mut t = Integer::from(abs);
+    if sign[0] != 0 {
+        t = -t;
+    }
+    Ok(SplitNode { p, q, t })
+}
+
+fn read_nat<R: Read>(r: &mut R) -> io::Result<Natural> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    let count = u64::from_le_bytes(buf) as usize;
+    let mut bytes = vec![0u8; count * 8];
+    r.read_exact(&mut bytes)?;
+    let limbs: Vec<u64> = bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    Ok(Natural::from_owned_limbs_asc(limbs))
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    #[test]
+    fn test_spill_roundtrip() {
+        let node = leaf_block(0, 300);
+        let path = std::env::temp_dir().join(format!(
+            "pi_engine_spill_test_{}.bin",
+            std::process::id()
+        ));
+        spill_node(&node, &path).unwrap();
+        let back = load_node(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.p, node.p);
+        assert_eq!(back.q, node.q);
+        assert_eq!(back.t, node.t);
+    }
 }

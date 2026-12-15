@@ -46,13 +46,14 @@ pub fn compute_pi_with_sqrt(
     // 2. Division stage
     let t_div = Instant::now();
     let t_num_start = Instant::now();
-    let numerator = (Natural::from(D) * sqrt_val) * &tree.q;
+    let scaled_sqrt = Natural::from(D) * sqrt_val;
+    let numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &tree.q);
     let num_sec = t_num_start.elapsed().as_secs_f64();
 
     let t_divide_start = Instant::now();
     // Integer division truncates toward zero, matching the fixed-point
     // Chudnovsky evaluation.
-    let pi_int = Integer::from(numerator) / &tree.t;
+    let pi_int = crate::arithmetic::div_dispatch(&numerator, &tree.t);
     let divide_sec = t_divide_start.elapsed().as_secs_f64();
     let div_sec = t_div.elapsed().as_secs_f64();
     eprintln!(
@@ -97,12 +98,13 @@ pub fn compute_pi_natural(
     let t_num_start = Instant::now();
     // `q` is moved into the product and released immediately afterwards, so it
     // is not resident during the (large) division below.
-    let numerator = (Natural::from(D) * sqrt_val) * q;
+    let scaled_sqrt = Natural::from(D) * sqrt_val;
+    let numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &q);
     let num_sec = t_num_start.elapsed().as_secs_f64();
     eprintln!("    [mem] after numerator: {:.1} MB", get_current_rss_mb());
 
     let t_divide_start = Instant::now();
-    let pi_int = Integer::from(numerator) / t;
+    let pi_int = crate::arithmetic::div_dispatch(&numerator, &t);
     let divide_sec = t_divide_start.elapsed().as_secs_f64();
     eprintln!("    [mem] after divide: {:.1} MB", get_current_rss_mb());
     let div_sec = t_div.elapsed().as_secs_f64();

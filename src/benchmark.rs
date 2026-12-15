@@ -5,6 +5,7 @@ use crate::sqrt::sqrt_chudnovsky;
 use std::time::Instant;
 
 pub fn run_benchmark(digits: usize, num_workers: usize, pattern: Option<&str>) {
+    crate::arithmetic::relax_large_slots_for_small(digits);
     let cpu_total = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
