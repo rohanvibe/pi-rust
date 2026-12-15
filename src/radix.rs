@@ -10,10 +10,18 @@
 //!             divide-and-conquer routine, then chunk formatting.
 //! * `dc` — the same divide-and-conquer split as `pdc`, but sequential and all
 //!          the way down to single 19-digit limbs.
+//! * `pdc2` — like `pdc`, but splits use plain division (no precomputed
+//!          inverses) and the top two split levels run sequentially so at
+//!          most one full-size division workspace is live at a time
+//!          (measured ~5% faster conversion at 50M digits; opt-in, since at
+//!          billion-digit scale its parallel lower-level divisions add
+//!          workspace the sequential converter avoids). The streaming
+//!          writer ([`write_decimal_to`]) uses the same splitting in
+//!          bounded batches and is the default streamed path.
 //!
 //! All backends produce identical output; tests assert it.
 
-use malachite::base::num::arithmetic::traits::{DivModPrecomputed, SquareAssign};
+use malachite::base::num::arithmetic::traits::{DivMod, DivModPrecomputed, SquareAssign};
 use malachite::base::num::basic::traits::Zero;
 use malachite::base::num::conversion::traits::Digits;
 use malachite::base::num::logic::traits::SignificantBits;
@@ -21,18 +29,6 @@ use malachite::natural::Natural;
 use std::cmp::Ordering;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write as IoWrite};
-
-/// Adapter that lets any `io::Write` sink be used with the `fmt::Write` macros
-/// used by the divide-and-conquer converters. This lets us stream decimal
-/// digits straight to a file instead of materialising one giant `String` in
-/// memory (critical for billion-digit runs where the output string alone is
-/// ~1 GiB).
-struct IoWriteFmt<W: IoWrite>(W);
-impl<W: IoWrite> FmtWrite for IoWriteFmt<W> {
-    fn write_str(&mut self, s: &str) -> ::std::fmt::Result {
-        self.0.write_all(s.as_bytes()).map_err(|_| ::std::fmt::Error)
-    }
-}
 
 /// Wraps an `io::Write` sink to (a) count the bytes written and (b) retain the
 /// first `cap` bytes, so callers can stream digits to a file while still
@@ -66,34 +62,59 @@ impl<W: IoWrite> IoWrite for CountingSink<W> {
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
+/// Subtrees at or below this level are converted (in parallel) and written
+/// as one batch by the streaming writer: at most `19 * 2^16` ≈ 1.25M digits
+/// (~1.25 MB of text) are held in memory at once.
+const BATCH_LEVEL: usize = 16;
+
 /// Writes the decimal digits of `n` directly to `sink` (e.g. a file) and
-/// returns the exact number of digits written. Uses the sequential
-/// divide-and-conquer backend so digits are emitted in order without building
-/// the full string in memory. This is the memory-friendly path for very large
-/// outputs (e.g. billion-digit runs where the output string alone is ~1 GiB).
+/// returns the exact number of digits written. Digits are emitted in order
+/// without building the full string in memory: the number is split by
+/// plain division depth-first (one division workspace live at a time), and
+/// each subtree of at most ~1.25M digits is converted in parallel with
+/// [`to_decimal_string_pdc2`]'s splitting, written, and dropped. This is
+/// the memory-friendly path for very large outputs (e.g. billion-digit
+/// runs where the output string alone is ~1 GiB), and is both faster and
+/// lighter than the previous all-the-way sequential variant (which also
+/// retained precomputed division data for every level).
 pub fn write_decimal_to<W: IoWrite>(n: &Natural, mut sink: W) -> io::Result<usize> {
     if n == &Natural::ZERO {
         sink.write_all(b"0")?;
         return Ok(1);
     }
 
-    let mut powers = Vec::new();
-    let mut power = Natural::from(BASE);
-    loop {
-        let done = power.cmp(n) == Ordering::Greater;
-        let data = Natural::precompute_div_mod_data(&power);
-        powers.push((power.clone(), data));
-        if done {
-            break;
-        }
-        power.square_assign();
+    let powers = powers_until(n);
+    let k = powers.len() - 1;
+    if k == 0 {
+        let s = n.to_string();
+        sink.write_all(s.as_bytes())?;
+        return Ok(s.len());
     }
 
-    let k = powers.len() - 1;
-    let mut sink = IoWriteFmt(CountingSink::new(sink, 0));
-    convert(n.clone(), k, &powers, false, &mut sink);
-    sink.0.flush()?;
-    Ok(sink.0.count())
+    let mut counted = CountingSink::new(sink, 0);
+    write_rec(n.clone(), k, k, &powers, false, &mut counted)?;
+    counted.flush()?;
+    Ok(counted.count())
+}
+
+fn write_rec<W: IoWrite>(
+    n: Natural,
+    j: usize,
+    top_j: usize,
+    powers: &[Natural],
+    pad: bool,
+    out: &mut W,
+) -> io::Result<()> {
+    if j <= BATCH_LEVEL {
+        let s = convert_par2(n, j, top_j, powers, pad);
+        return out.write_all(s.as_bytes());
+    }
+    let (q, r) = n.div_mod(&powers[j - 1]);
+    if !pad && q == Natural::ZERO {
+        return write_rec(r, j - 1, top_j, powers, false, out);
+    }
+    write_rec(q, j - 1, top_j, powers, pad, out)?;
+    write_rec(r, j - 1, top_j, powers, true, out)
 }
 
 /// 10^19 is the largest power of ten that fits in a `u64`.
@@ -117,6 +138,7 @@ const PAR_LEVEL: usize = 9;
 pub fn to_decimal_string(n: &Natural) -> String {
     match std::env::var("PI_RADIX").as_deref() {
         Ok("pdc") => to_decimal_string_pdc(n),
+        Ok("pdc2") => to_decimal_string_pdc2(n),
         Ok("dc") => to_decimal_string_dc(n),
         Ok("limbs") => to_decimal_string_limbs(n),
         _ => to_decimal_string_std(n),
@@ -289,6 +311,74 @@ where
     out
 }
 
+/// Parallel divide-and-conquer converter, v2.
+///
+/// Same recursive shape as [`to_decimal_string_pdc`], but splits use plain
+/// division by the precomputed powers of `10^19`. At the top levels each
+/// divisor is used only once or twice, so computing its precomputed
+/// inverse (Barrett data) costs more than the division it accelerates —
+/// measured ~0.5s of inverse precomputation at 10M digits, which is why
+/// `pdc` matched the sequential converter despite using all cores.
+///
+/// Parallelism is deliberately withheld from the top two split levels:
+/// concurrent full-size divisions each allocate a workspace comparable to
+/// the operand, which at 50M digits stacked ~400MB of extra peak RSS.
+/// Below those levels divisions are at most a quarter of the input size.
+/// Withholding the top levels costs most of the parallel gain (~5%
+/// conversion improvement measured at 50M digits), so this backend is
+/// opt-in (`PI_RADIX=pdc2`) rather than the default; the streaming writer
+/// reuses the same splitting inside bounded-size batches.
+pub fn to_decimal_string_pdc2(n: &Natural) -> String {
+    if n == &Natural::ZERO {
+        return "0".to_string();
+    }
+    let vals = powers_until(n);
+    let k = vals.len() - 1;
+    if k == 0 {
+        return n.to_string();
+    }
+    convert_par2(n.clone(), k, k, &vals, false)
+}
+
+fn convert_par2(n: Natural, j: usize, top_j: usize, powers: &[Natural], pad: bool) -> String {
+    if j <= BASE_LEVEL {
+        let s = n.to_string();
+        if pad {
+            let target = BASE_DIGITS << j;
+            if s.len() < target {
+                let mut out = String::with_capacity(target);
+                for _ in 0..target - s.len() {
+                    out.push('0');
+                }
+                out.push_str(&s);
+                return out;
+            }
+        }
+        return s;
+    }
+
+    let (q, r) = n.div_mod(&powers[j - 1]);
+    if !pad && q == Natural::ZERO {
+        return convert_par2(r, j - 1, top_j, powers, false);
+    }
+
+    let (qs, rs) = if j + 2 <= top_j {
+        rayon::join(
+            || convert_par2(q, j - 1, top_j, powers, pad),
+            || convert_par2(r, j - 1, top_j, powers, true),
+        )
+    } else {
+        (
+            convert_par2(q, j - 1, top_j, powers, pad),
+            convert_par2(r, j - 1, top_j, powers, true),
+        )
+    };
+
+    let mut out = qs;
+    out.push_str(&rs);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +389,27 @@ mod tests {
         assert_eq!(to_decimal_string_dc(&n), expected, "dc mismatch");
         assert_eq!(to_decimal_string_limbs(&n), expected, "limbs mismatch");
         assert_eq!(to_decimal_string_pdc(&n), expected, "pdc mismatch");
+        assert_eq!(to_decimal_string_pdc2(&n), expected, "pdc2 mismatch");
+    }
+
+    #[test]
+    fn test_write_decimal_to_matches_std() {
+        use malachite::base::num::arithmetic::traits::Pow as _;
+        let values = [
+            Natural::from(0u32),
+            Natural::from(1u32),
+            Natural::from(BASE),
+            Natural::from(10u32).pow(5000u64) + Natural::from(1u32),
+            Natural::from(10u32).pow(200_000u64) - Natural::from(1u32),
+            Natural::from(10u32).pow(200_000u64) + Natural::from(12345u32),
+        ];
+        for n in values {
+            let expected = to_decimal_string_std(&n);
+            let mut buf: Vec<u8> = Vec::new();
+            let written = write_decimal_to(&n, &mut buf).unwrap();
+            assert_eq!(written, expected.len(), "written count mismatch");
+            assert_eq!(buf, expected.as_bytes(), "streamed digits mismatch");
+        }
     }
 
     #[test]

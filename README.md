@@ -216,14 +216,17 @@ with an 8% runtime cost. The gate is tunable for experiments with `PI_MUL_CONCUR
 
 ### Radix conversion backends
 
-`src/radix.rs` exposes four interchangeable base-10 converters (selectable with `PI_RADIX`). The default is Malachite's built-in converter:
+`src/radix.rs` exposes five interchangeable base-10 converters (selectable with `PI_RADIX`). The default is Malachite's built-in converter:
 
 | `PI_RADIX` | Backend | 10M-digit time |
 |:---|:---|---:|
 | `std` (default) | Malachite `Display` | ~1.5–1.7s |
 | `pdc` | Parallel divide-and-conquer (base 10^19) | ~1.7–1.9s |
+| `pdc2` | Parallel plain-division splitting, top two levels sequential | ~1.5s |
 | `limbs` | Base-10^19 limb extraction | ~2.7s |
 | `dc` | Custom precomputed-inverse divide-and-conquer | ~3.6s |
+
+`pdc`/`pdc2` remain opt-in: with only the top levels made sequential (to bound division workspace), `pdc2` measures only ~5% faster conversion at 50M digits, and at billion-digit scale its parallel lower-level divisions add workspace the sequential converter avoids. The streamed-output path (`PI_OUTPUT`) instead uses bounded batches (~1.25M digits) of the same plain-division splitting — measured streamed conversion at 10M digits improved from 4.74s to 1.84s with byte-identical output, at no extra peak memory.
 
 ```bash
 PI_RADIX=dc ./target/release/pi_engine compute 10M
