@@ -9,7 +9,7 @@
       "version": "latest"
     }
   },
-  "remoteUser": "root",
+  "remoteUser": "vscode",
   "postCreateCommand": "cargo build --release --locked && cargo test --release --locked",
   "customizations": {
     "vscode": {
