@@ -8,7 +8,7 @@ FROM mcr.microsoft.com/devcontainers/rust:1-bookworm
 # `time`: GNU time for the wall-clock / peak-RSS benchmark commands.
 USER root
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential pkg-config time sudo \
+ && apt-get install -y --no-install-recommends build-essential pkg-config time sudo m4 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -s /bin/bash codespace \
  && echo "codespace ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/codespace \

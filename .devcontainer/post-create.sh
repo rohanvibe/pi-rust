@@ -29,4 +29,4 @@ git add "$LOG"
 GIT_AUTHOR_NAME=codespace GIT_AUTHOR_EMAIL=codespace@localhost \
 GIT_COMMITTER_NAME=codespace GIT_COMMITTER_EMAIL=codespace@localhost \
   git commit -m "Codespace benchmark results ($(date -u +%FT%TZ))"
-git push origin codespace-results
+git push -f origin codespace-results
