@@ -14,17 +14,17 @@ use crate::arithmetic::{
 /// the tree; 256 is a good balance on this machine.
 const LEAF_BLOCK: u64 = 256;
 
-fn combine_dispatch(left: &SplitNode, right: &SplitNode, need_p: bool, len: u64) -> SplitNode {
+fn combine_dispatch(left: SplitNode, right: SplitNode, need_p: bool, len: u64) -> SplitNode {
     if need_p {
         if len > 32768 {
-            combine_par(left, right)
+            combine_par(&left, &right)
         } else {
-            combine_owned(left.clone(), right.clone())
+            combine_owned(left, right)
         }
     } else if len > 32768 {
-        combine_final_par(left, right)
+        combine_final_par(&left, &right)
     } else {
-        combine_final_owned(left.clone(), right.clone())
+        combine_final_owned(left, right)
     }
 }
 
@@ -88,7 +88,7 @@ fn split(a: u64, b: u64, need_p: bool) -> SplitNode {
             };
         }
         let right = split(mid, b, need_p);
-        return combine_dispatch(&left, &right, need_p, len);
+        return combine_dispatch(left, right, need_p, len);
     }
 
     let (left, right) = if len <= 2048 {
@@ -100,7 +100,7 @@ fn split(a: u64, b: u64, need_p: bool) -> SplitNode {
         )
     };
 
-    combine_dispatch(&left, &right, need_p, len)
+    combine_dispatch(left, right, need_p, len)
 }
 
 /// Builds the full tree, including every `P`.

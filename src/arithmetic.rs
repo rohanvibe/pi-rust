@@ -2,7 +2,7 @@ use malachite::integer::Integer;
 use malachite::natural::Natural;
 use malachite::base::num::arithmetic::traits::Pow;
 use malachite::base::num::logic::traits::SignificantBits;
-use malachite::base::num::arithmetic::traits::{Abs, Sign};
+use malachite::base::num::arithmetic::traits::Sign;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -78,6 +78,17 @@ fn mul_gate_huge_bits() -> u64 {
     *V.get_or_init(|| env_u64("PI_MUL_HUGE_BITS", 1_000_000_000))
 }
 
+fn mul_gate_large_slots() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("PI_MUL_LARGE_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1)
+    })
+}
+
 /// Multiplies at or above this width are limited to two concurrent slots.
 fn mul_gate_large_bits() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
@@ -133,11 +144,7 @@ fn maybe_limit(bits_a: u64, bits_b: u64) -> Option<MulPermit> {
     } else if total >= mul_gate_large_bits() {
         // Large multiplies have sizeable FFT scratch buffers. One slot lowers
         // peak RSS; set PI_MUL_LARGE_SLOTS=2 to favor runtime instead.
-        let large_slots: usize = std::env::var("PI_MUL_LARGE_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(1);
+        let large_slots = mul_gate_large_slots();
         while state.huge_active || state.huge_waiting || state.large_in_use >= large_slots {
             state = gate.cv.wait(state).unwrap();
         }
@@ -195,28 +202,23 @@ fn mul_nat_gmp(a: &Natural, b: &Natural) -> Natural {
     Natural::from_owned_limbs_asc(r.to_digits::<u64>(Order::Lsf))
 }
 
-fn int_abs_nat(a: &Integer) -> Natural {
-    Natural::try_from(a.clone().abs()).expect("abs of Integer is nonnegative")
+fn apply_sign(mag: Natural, negative: bool) -> Integer {
+    let r = Integer::from(mag);
+    if negative {
+        -r
+    } else {
+        r
+    }
 }
 
 fn mul_int_nat_gmp(a: &Integer, b: &Natural) -> Integer {
-    let mag = mul_nat_gmp(&int_abs_nat(a), b);
-    let r = Integer::from(mag);
-    if a.sign() == std::cmp::Ordering::Less {
-        -r
-    } else {
-        r
-    }
+    let mag = mul_nat_gmp(a.unsigned_abs_ref(), b);
+    apply_sign(mag, a.sign() == std::cmp::Ordering::Less)
 }
 
 fn mul_nat_int_gmp(a: &Natural, b: &Integer) -> Integer {
-    let mag = mul_nat_gmp(a, &int_abs_nat(b));
-    let r = Integer::from(mag);
-    if b.sign() == std::cmp::Ordering::Less {
-        -r
-    } else {
-        r
-    }
+    let mag = mul_nat_gmp(a, b.unsigned_abs_ref());
+    apply_sign(mag, b.sign() == std::cmp::Ordering::Less)
 }
 
 /// `Natural * Natural` with the large-multiply gate applied.
@@ -231,6 +233,9 @@ pub(crate) fn mul_nat(a: &Natural, b: &Natural) -> Natural {
 }
 
 /// `Integer * Natural` with the large-multiply gate applied.
+/// Multiplies magnitudes (via `unsigned_abs_ref`, no operand clone) and
+/// re-applies the sign — cheaper and lower-peak than converting the
+/// Natural operand into a cloned Integer first.
 #[inline]
 fn mul_int_nat(a: &Integer, b: &Natural) -> Integer {
     let (ba, bb) = (a.significant_bits(), b.significant_bits());
@@ -238,7 +243,10 @@ fn mul_int_nat(a: &Integer, b: &Natural) -> Integer {
         return mul_int_nat_gmp(a, b);
     }
     let _permit = maybe_limit(ba, bb);
-    a * Integer::from(b)
+    // Direct magnitude product (not `mul_nat`, which would re-acquire the
+    // gate permit this call already holds).
+    let mag = a.unsigned_abs_ref() * b;
+    apply_sign(mag, a.sign() == std::cmp::Ordering::Less)
 }
 
 /// `Natural * Integer` with the large-multiply gate applied.
@@ -249,7 +257,8 @@ fn mul_nat_int(a: &Natural, b: &Integer) -> Integer {
         return mul_nat_int_gmp(a, b);
     }
     let _permit = maybe_limit(ba, bb);
-    Integer::from(a) * b
+    let mag = a * b.unsigned_abs_ref();
+    apply_sign(mag, b.sign() == std::cmp::Ordering::Less)
 }
 
 /// `numerator / denominator` (truncating, denominator nonzero), routed to
@@ -260,19 +269,18 @@ fn mul_nat_int(a: &Natural, b: &Integer) -> Integer {
 pub(crate) fn div_dispatch(num: &Natural, den: &Integer) -> Integer {
     let (ba, bb) = (num.significant_bits(), den.significant_bits());
     if !use_gmp(ba, bb) {
-        return Integer::from(num.clone()) / den;
+        // Divide by the denominator's magnitude (no numerator clone) and
+        // re-apply the sign. The numerator is nonnegative, so the result
+        // is negative exactly when the denominator is.
+        let mag = num / den.unsigned_abs_ref();
+        return apply_sign(mag, den.sign() == std::cmp::Ordering::Less);
     }
     use rug::{integer::Order, Complete, Integer as RugInteger};
     let gn = RugInteger::from_digits(&num.to_limbs_asc(), Order::Lsf);
-    let gd = RugInteger::from_digits(&int_abs_nat(den).to_limbs_asc(), Order::Lsf);
+    let gd = RugInteger::from_digits(&den.unsigned_abs_ref().to_limbs_asc(), Order::Lsf);
     let q = (&gn / &gd).complete();
     let mag = Natural::from_owned_limbs_asc(q.to_digits::<u64>(Order::Lsf));
-    let r = Integer::from(mag);
-    if den.sign() == std::cmp::Ordering::Less {
-        -r
-    } else {
-        r
-    }
+    apply_sign(mag, den.sign() == std::cmp::Ordering::Less)
 }
 
 
@@ -332,12 +340,31 @@ pub fn leaf(a: u64) -> SplitNode {
 #[inline]
 #[allow(dead_code)]
 pub fn combine_owned(left: SplitNode, right: SplitNode) -> SplitNode {
-    let tq = mul_int_nat(&left.t, &right.q);
-    let pt = mul_nat_int(&left.p, &right.t);
+    let SplitNode {
+        p: lp,
+        q: lq,
+        t: lt,
+    } = left;
+    let SplitNode {
+        p: rp,
+        q: rq,
+        t: rt,
+    } = right;
+    // Consume operands as soon as their last use is done (order chosen so
+    // every operand is dropped right after its final product): freed
+    // blocks are then reusable by the next product's scratch instead of
+    // staying live alongside all four products until the end.
+    let tq = mul_int_nat(&lt, &rq);
+    drop(lt);
+    let q = mul_nat(&lq, &rq);
+    drop(lq);
+    drop(rq);
+    let p = mul_nat(&lp, &rp);
+    drop(rp);
+    let pt = mul_nat_int(&lp, &rt);
+    drop(lp);
+    drop(rt);
     let t = tq + pt;
-
-    let p = mul_nat(&left.p, &right.p);
-    let q = mul_nat(&left.q, &right.q);
 
     SplitNode { p, q, t }
 }
@@ -421,10 +448,16 @@ pub fn combine_final_par(left: &SplitNode, right: &SplitNode) -> SplitNode {
 pub fn combine_final_owned(left: SplitNode, right: SplitNode) -> SplitNode {
     let SplitNode { p: lp, q: lq, t: lt } = left;
     let SplitNode { q: rq, t: rt, .. } = right;
+    // Same consume-as-you-go ordering as `combine_owned`.
     let tq = mul_int_nat(&lt, &rq);
-    let pt = mul_nat_int(&lp, &rt);
-    let t = tq + pt;
+    drop(lt);
     let q = mul_nat(&lq, &rq);
+    drop(lq);
+    drop(rq);
+    let pt = mul_nat_int(&lp, &rt);
+    drop(lp);
+    drop(rt);
+    let t = tq + pt;
     SplitNode {
         p: Natural::from(1u32),
         q,
@@ -448,12 +481,13 @@ pub fn leaf_block(a: u64, b: u64) -> SplitNode {
     let mut acc = leaf(a);
     for i in (a + 1)..b {
         let term = leaf(i);
-        // T = T * q_i + P * t_i  (P here is the running product, before update)
-        let tq = acc.t.clone() * Integer::from(&term.q);
-        let pt = Integer::from(&acc.p) * &term.t;
+        // T = T * q_i + P * t_i  (P here is the running product, before update).
+        // Reference products only — no clones of the growing accumulator.
+        let tq = mul_int_nat(&acc.t, &term.q);
+        let pt = mul_nat_int(&acc.p, &term.t);
         acc.t = tq + pt;
-        acc.p = acc.p * &term.p;
-        acc.q = acc.q * &term.q;
+        acc.p *= &term.p;
+        acc.q *= &term.q;
     }
     acc
 }
@@ -476,7 +510,7 @@ pub fn spill_node(node: &SplitNode, path: &Path) -> io::Result<()> {
         write_nat(&mut w, &node.q)?;
         let neg = node.t.sign() == std::cmp::Ordering::Less;
         w.write_all(&[neg as u8])?;
-        write_nat(&mut w, &int_abs_nat(&node.t))?;
+        write_nat(&mut w, node.t.unsigned_abs_ref())?;
         w.flush()
     };
     write(&tmp_path)?;

@@ -2,7 +2,7 @@ use crate::arithmetic::{SplitNode, D};
 use crate::radix;
 use crate::radix::CountingSink;
 use crate::sqrt::sqrt_chudnovsky;
-use malachite::{Integer, Natural};
+use malachite::Natural;
 use std::fs::File;
 use std::io;
 use std::path::Path;

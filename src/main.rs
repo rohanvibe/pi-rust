@@ -106,26 +106,6 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
     println!("=======================================================\n");
 
     let t0 = Instant::now();
-    let sampler_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler_stop2 = sampler_stop.clone();
-    let t0c = t0;
-    std::thread::spawn(move || {
-        let mut max=(0.0f64,0.0f64);
-        while !sampler_stop2.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(c)=std::fs::read_to_string("/proc/self/status") {
-                for line in c.lines() {
-                    if line.starts_with("VmRSS:") {
-                        let kb: f64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-                        let mb=kb/1024.0;
-                        let el=t0c.elapsed().as_secs_f64();
-                        if mb>max.0 { max=(mb,el); }
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        eprintln!("    [sampler] max RSS {:.1} MB at t={:.2}s", max.0, max.1);
-    });
     // The sqrt only depends on the precision, so compute it on the otherwise
     // idle core while the binary split tree is built.
     let precision = digits + 10;
@@ -180,8 +160,6 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
         is_valid
     };
 
-    sampler_stop.store(true,std::sync::atomic::Ordering::Relaxed);
-    std::thread::sleep(std::time::Duration::from_millis(150));
     let total_time = t0.elapsed().as_secs_f64();
     let peak_rss = get_peak_rss_mb();
 

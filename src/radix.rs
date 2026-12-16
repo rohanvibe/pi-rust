@@ -84,7 +84,7 @@ pub fn write_decimal_to<W: IoWrite>(n: &Natural, mut sink: W) -> io::Result<usiz
     }
 
     let powers = powers_until(n);
-    let k = powers.len() - 1;
+    let k = powers.len();
     if k == 0 {
         let s = n.to_string();
         sink.write_all(s.as_bytes())?;
@@ -176,17 +176,15 @@ pub fn to_decimal_string_limbs(n: &Natural) -> String {
     out
 }
 
-/// Builds `[10^19, (10^19)^2, (10^19)^4, ...]` up to the first power strictly
-/// greater than `n`.
+/// Builds `[10^19, (10^19)^2, (10^19)^4, ...]` containing every power
+/// `<= n`. The first power strictly greater than `n` is needed only as a
+/// level bound, never as a divisor, so it is not retained: its clone was
+/// up to twice the input size held live for the whole conversion.
 fn powers_until(n: &Natural) -> Vec<Natural> {
     let mut powers = Vec::new();
     let mut power = Natural::from(BASE);
-    loop {
-        let done = power.cmp(n) == Ordering::Greater;
+    while power.cmp(n) != Ordering::Greater {
         powers.push(power.clone());
-        if done {
-            break;
-        }
         power.square_assign();
     }
     powers
@@ -228,17 +226,13 @@ pub fn to_decimal_string_dc(n: &Natural) -> String {
 
     let mut powers = Vec::new();
     let mut power = Natural::from(BASE);
-    loop {
-        let done = power.cmp(n) == Ordering::Greater;
+    while power.cmp(n) != Ordering::Greater {
         let data = Natural::precompute_div_mod_data(&power);
         powers.push((power.clone(), data));
-        if done {
-            break;
-        }
         power.square_assign();
     }
 
-    let k = powers.len() - 1;
+    let k = powers.len();
     let capacity = (n.significant_bits() as usize * 30103 / 100_000) + 2;
     let mut out = String::with_capacity(capacity);
     convert(n.clone(), k, &powers, false, &mut out);
@@ -255,7 +249,7 @@ pub fn to_decimal_string_pdc(n: &Natural) -> String {
     }
 
     let vals = powers_until(n);
-    let k = vals.len() - 1;
+    let k = vals.len();
     if k == 0 {
         return n.to_string();
     }
@@ -342,7 +336,7 @@ pub fn to_decimal_string_pdc2(n: &Natural) -> String {
         return "0".to_string();
     }
     let vals = powers_until(n);
-    let k = vals.len() - 1;
+    let k = vals.len();
     if k == 0 {
         return n.to_string();
     }
@@ -362,7 +356,7 @@ pub fn to_decimal_string_pdc2_fast(n: &Natural) -> String {
         return "0".to_string();
     }
     let vals = powers_until(n);
-    let k = vals.len() - 1;
+    let k = vals.len();
     if k == 0 {
         return n.to_string();
     }
