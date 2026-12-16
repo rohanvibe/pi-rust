@@ -4,6 +4,11 @@
     "context": ".",
     "dockerfile": "Dockerfile"
   },
+  "features": {
+    "ghcr.io/devcontainers/features/sshd:1": {
+      "version": "latest"
+    }
+  },
   "remoteUser": "root",
   "postCreateCommand": "cargo build --release --locked && cargo test --release --locked",
   "customizations": {
