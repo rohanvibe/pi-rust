@@ -10,7 +10,7 @@
     }
   },
   "remoteUser": "codespace",
-  "postCreateCommand": "cargo build --release --locked && cargo test --release --locked",
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer"]
