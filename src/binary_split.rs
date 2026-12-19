@@ -30,11 +30,12 @@ fn combine_dispatch(left: SplitNode, right: SplitNode, need_p: bool, len: u64) -
 
 /// Subtrees covering at least this many terms spill their left child to a
 /// temporary file while the right child is computed (see `split`), and
-/// merge sequentially instead of in parallel. The default (14M terms)
-/// engages at the root only for runs of ≈200M+ output digits — below that
-/// the fast parallel path is untouched. Deeper levels spill only on
-/// proportionally larger runs, so both the RAM saving and the runtime
-/// cost grow with problem size, where the trade is worth it. Override
+/// merge sequentially instead of in parallel. The default
+/// (70,513,671 terms = one billion output digits) engages only at runs of
+/// ≈1B+ output digits — below that the fast parallel path is untouched,
+/// so 800M runs use the same normal settings as 10M/50M runs. Deeper levels
+/// spill only on proportionally larger runs, so both the RAM saving and the
+/// runtime cost grow with problem size, where the trade is worth it. Override
 /// with `PI_SPILL_TERMS`.
 pub(crate) fn spill_min_terms() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -43,7 +44,7 @@ pub(crate) fn spill_min_terms() -> u64 {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(14_000_000)
+            .unwrap_or(70_513_671)
     })
 }
 

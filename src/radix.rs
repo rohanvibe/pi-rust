@@ -139,6 +139,11 @@ const BASE: u64 = 10_000_000_000_000_000_000;
 /// the chunk to malachite's converter.
 const BASE_LEVEL: usize = 15;
 
+/// Largest bit length that still uses the normal fast converter. This is
+/// just under 1B decimal digits (~3.322 Gbit); at 1B+ digits conversion
+/// switches to the bounded-memory sequential path.
+const FAST_RADIX_MAX_BITS: u64 = 3_321_900_000;
+
 /// Start using rayon at this level. Lower levels are too small to be worth
 /// scheduling.
 const PAR_LEVEL: usize = 9;
@@ -157,13 +162,13 @@ pub fn to_decimal_string(n: &Natural) -> String {
         Ok("pdc2") => to_decimal_string_pdc2(n),
         Ok("dc") => to_decimal_string_dc(n),
         Ok("limbs") => to_decimal_string_limbs(n),
-        // Default policy by size: small inputs use the unrestricted
+        // Default policy by size: runs below 1B digits use the unrestricted
         // parallel converter (trades workspace RAM for speed, measured
-        // ~11-20% faster conversion up to ~64M digits); large inputs use
-        // the sequential converter, whose workspace stays bounded at
-        // billion-digit scale. `PI_RADIX=pdc2` selects the bounded
-        // parallel variant explicitly at any size.
-        _ if (4_000_000..=212_000_000).contains(&n.significant_bits()) => {
+        // ~11-20% faster conversion); at 1B+ digits use the sequential
+        // converter, whose workspace stays bounded at billion-digit scale.
+        // `PI_RADIX=pdc2` selects the bounded parallel variant explicitly at
+        // any size.
+        _ if (4_000_000..=FAST_RADIX_MAX_BITS).contains(&n.significant_bits()) => {
             to_decimal_string_fast_owned(n.clone())
         }
         _ => to_decimal_string_std(n),
@@ -187,7 +192,7 @@ pub fn to_decimal_string_owned(n: Natural) -> String {
             drop(n);
             s
         }
-        _ if (4_000_000..=212_000_000).contains(&n.significant_bits()) => {
+        _ if (4_000_000..=FAST_RADIX_MAX_BITS).contains(&n.significant_bits()) => {
             to_decimal_string_fast_owned(n)
         }
         _ => {
@@ -599,10 +604,10 @@ fn to_decimal_string_pdc2_owned(n: Natural) -> String {
 /// split level runs in parallel (measured ~11% faster conversion at 10M
 /// digits, ~20% at 50M). Concurrent top-level divisions stack their
 /// workspaces, which at 50M digits raised the run peak from ~1.0GB to
-/// ~1.4GB — acceptable at these sizes, so this is the automatic default
-/// for inputs up to ~64M digits (212M bits) where the trade is worthwhile.
-/// Larger inputs use the sequential converter (or the bounded `pdc2` when
-/// explicitly selected), which needs no such workspace headroom.
+/// ~1.4GB — the automatic default below 1B digits (~3.322 Gbit), matching
+/// the normal settings used at 10M/50M. Inputs at 1B+ digits use the
+/// sequential converter (or the bounded `pdc2` when explicitly selected),
+/// which needs no such workspace headroom.
 #[allow(dead_code)]
 pub fn to_decimal_string_pdc2_fast(n: &Natural) -> String {
     to_decimal_string_pdc2_fast_owned(n.clone())

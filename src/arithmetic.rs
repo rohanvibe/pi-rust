@@ -72,11 +72,12 @@ fn mul_gate_min_bits() -> u64 {
 }
 
 /// A multiply whose operands sum to at least this many bits gets an exclusive
-/// slot. At 133M output digits the root `Q` and `T * Qr` products are
-/// ~1.11G bits; the next-largest products are ~0.55G bits.
+/// slot. The default keeps runs below 1B digits on the normal path; at 1B+
+/// digits the root `Q` and `T * Qr` products are several Gbit wide, and the
+/// next-largest products are about half that.
 fn mul_gate_huge_bits() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("PI_MUL_HUGE_BITS", 1_000_000_000))
+    *V.get_or_init(|| env_u64("PI_MUL_HUGE_BITS", 7_500_000_000))
 }
 
 fn mul_gate_large_slots() -> usize {
@@ -164,32 +165,29 @@ fn maybe_limit(bits_a: u64, bits_b: u64) -> Option<MulPermit> {
     }
 }
 
+/// Compatibility hook kept for existing callers. With prime-factor
+/// cancellation enabled and the full worker count, one large-multiply slot
+/// with the 90 Mbit threshold is both faster and much lower peak RSS than
+/// allowing two concurrent large multiplies.
+pub(crate) fn relax_large_slots_for_small(_digits: usize) {}
+
 /// Combined operand width at or above which multiplications are routed to
 /// Rug/GMP instead of Malachite. GMP's FFT multiplication uses a much
 /// smaller scratch workspace than Malachite's (whole-run peak at 10M
 /// digits: ~150MB vs ~360MB), at the cost of slower multiplication
 /// (~1.5x measured at 33M-133Mbit operands). The default threshold
-/// (1.5Gbit) engages only for the root multiplications of ≈200M+ digit
+/// (7.5Gbit) engages only for the root multiplications of ≈1B+ digit
 /// runs, where Malachite's scratch becomes the peak-RAM driver; smaller
-/// runs keep the faster Malachite path untouched. Override with
-/// `PI_GMP_HUGE_BITS` (e.g. to test the path at moderate sizes).
-/// Below ~200M output digits, memory is plentiful on target machines, so
-/// trade RAM for speed: allow two concurrent large multiplications
-/// instead of one (measured ~2.5% faster at 50M digits for ~35% higher
-/// peak — worth it only where the peak is far from the ceiling). At
-/// 200M+ digits the conservative one-slot default stands, and the spill
-/// path (see `binary_split`) takes over memory control. No-op when the
-/// user set `PI_MUL_LARGE_SLOTS` explicitly. Must be called before the
-/// first gated multiplication (the gate reads the env var lazily).
-pub(crate) fn relax_large_slots_for_small(_digits: usize) {
-    // Kept as a compatibility hook: with prime-factor cancellation enabled and
-    // full worker count, 1 large slot with a 90 Mbit threshold is both faster
-    // and much lower peak RSS than allowing 2 concurrent large multiplies.
-}
-
+/// runs (including 800M) keep the faster Malachite path untouched.
+/// Override with `PI_GMP_HUGE_BITS`.
+///
+/// Below 1B digits, memory is plentiful on target machines, so neither
+/// multiplication nor division trades runtime for RAM; at 1B+ the
+/// bounded-workspace paths (see `binary_split`) and spill control take
+/// over.
 fn gmp_huge_bits() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("PI_GMP_HUGE_BITS", 1_500_000_000))
+    *V.get_or_init(|| env_u64("PI_GMP_HUGE_BITS", 7_500_000_000))
 }
 
 fn use_gmp(bits_a: u64, bits_b: u64) -> bool {
@@ -264,7 +262,8 @@ fn rug_to_int(r: &rug::Integer) -> Integer {
 
 /// Owned huge combine evaluated entirely in Rug/GMP.
 ///
-/// At billion-digit scale the reference-based products in
+/// Huge-size operands: comparable to the 1B-digit root products, where
+/// the reference-based products in
 /// [`mul_nat_gmp`] are a memory problem: both operands are copied into Rug
 /// integers while the Malachite originals stay live, the product is copied
 /// back into a limb vector while the Rug copies are still live — roughly
@@ -430,22 +429,23 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 /// Above this many limbs of operand, `combine_owned` uses the limbs-native
-/// blocked combine instead of the Rug combine. Default 32M limbs = 256 MB
-/// operands — at/below this, GMP's FFT scratch (~2x the product) still fits
-/// comfortably alongside the operands; above it (root operands at ~1B
-/// digits are ~68M limbs / 550 MB) the scratch itself must be capped.
+/// blocked combine instead of the Rug combine. Default 64M limbs = 512 MB
+/// operands — below 1B digits the normal paths stay under this; at 1B+
+/// digits the root operands are ~70M limbs / 560 MB, where GMP's FFT
+/// scratch (~2x the product) must be capped.
 fn combine_limbs_min_limbs() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("PI_COMBINE_LIMBS_MIN_LIMBS", 33_554_432))
+    *V.get_or_init(|| env_usize("PI_COMBINE_LIMBS_MIN_LIMBS", 64_000_000))
 }
 
 /// Above this many limbs of denominator, division uses the reciprocal
 /// Newton algorithm (products via blocked multiplication) instead of
 /// GMP's `mpz_div`, whose workspace grows to ~3x the denominator size
-/// (~3.5 GB at 1B digits on top of ~3.1 GB of live operands).
+/// (~3.5 GB at 1B digits on top of live operands). Default 128M limbs =
+/// 1 GB denominator; below 1B digits the normal path stays under it.
 fn div_recip_min_limbs() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("PI_DIV_RECIP_MIN_LIMBS", 33_554_432))
+    *V.get_or_init(|| env_usize("PI_DIV_RECIP_MIN_LIMBS", 128_000_000))
 }
 
 /// Block size (in limbs) for blocked multiplication, adapted to the
@@ -1014,9 +1014,9 @@ pub(crate) fn div_exact_nat_assign(a: &mut Natural, d: &Natural) {
 }
 
 /// `numerator / denominator` (truncating, denominator nonzero), routed to
-/// Rug/GMP at the same huge-size threshold as multiplication: at
-/// 200M+ digits the division stage's Malachite workspaces are the peak
-/// RAM driver, and GMP's are smaller. Below the threshold this is plain
+/// Rug/GMP at the same huge-size threshold as multiplication: at 1B+
+/// digits the division stage's Malachite workspaces are the peak RAM
+/// driver, and GMP's are smaller. Below that threshold this is plain
 /// Malachite integer division.
 pub(crate) fn div_dispatch(num: &Natural, den: &Integer) -> Integer {
     let (ba, bb) = (num.significant_bits(), den.significant_bits());

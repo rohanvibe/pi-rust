@@ -190,9 +190,10 @@ size-tiered gate around large multiplications:
 
 | Tier | Combined operand width | Concurrent slots |
 |:---|---:|---:|
-| Huge (root `Q`, `T × Qr`) | ≥ 1.0 Gbit | 1 (exclusive) |
-| Large | ≥ 0.2 Gbit | 1 by default (`PI_MUL_LARGE_SLOTS=2` favors speed) |
-| Small | < 0.2 Gbit | Full worker parallelism |
+| Huge (root `Q`, `T × Qr`) | ≥ 7.5 Gbit | 1 (exclusive) |
+| Large | ≥ 0.09 Gbit | 1 by default (`PI_MUL_LARGE_SLOTS=2` favors speed) |
+| Small (gated) | ≥ 0.064 Gbit | Up to `PI_MUL_CONCURRENCY` (3) |
+| Below gate | < 0.064 Gbit | Full worker parallelism |
 
 Small multiplies are never gated. The tree is also consumed by the division
 stage so the huge `Q` factor is released as soon as the numerator is formed.
@@ -214,58 +215,60 @@ even lower-memory run at 50M, `PI_MUL_CONCURRENCY=1` measured 49.37s and
 with an 8% runtime cost. The gate is tunable for experiments with `PI_MUL_CONCURRENCY`,
 `PI_MUL_LARGE_SLOTS`, `PI_MUL_LARGE_BITS`, `PI_MUL_HUGE_BITS`, and `PI_MUL_LIMIT_BITS`.
 
-For runs of roughly 200M+ digits the trade reverses: a little runtime is exchanged for a
-much lower peak. Subtrees covering at least 14M terms (≈200M digits at the root; deeper
-levels only on proportionally larger runs) spill their left child to a temporary file
-while the right child is computed, then merge sequentially — one product and one
+For runs of roughly 1B+ digits the trade reverses: a little runtime is exchanged for a
+much lower peak. Subtrees covering at least 70,513,671 terms (≈1B digits at the root;
+deeper levels only on proportionally larger runs) spill their left child to a temporary
+file while the right child is computed, then merge sequentially — one product and one
 multiplication scratch live at a time — instead of merging in parallel. Multiplications
-with at least 1.5 Gbit of combined operands (root products at 200M+ digits, and the
+with at least 7.5 Gbit of combined operands (root products at 1B+ digits, and the
 numerator/division stage) are routed to Rug/GMP, whose FFT scratch is far smaller than
-Malachite's at a ~1.5× speed cost. Measured at 200M digits (streamed output,
-byte-identical): peak RSS 3780MB → 2737MB (−28%) for 240.7s → 269.9s (+12%) total.
-Tunable via `PI_SPILL_TERMS` and `PI_GMP_HUGE_BITS`; both default to engaging only at
-≈200M digits and above. Below 200M digits the opposite trade applies: the large-multiply
-gate relaxes to two slots and radix conversion uses the unrestricted parallel converter
-up to ~64M digits (at 50M digits: conversion ~10.2s → ~8.9s, peak ~1.0GB → ~1.46GB).
+Malachite's at a ~1.5× speed cost. Measured with these paths forced at 200M digits
+(streamed output, byte-identical): peak RSS 3780MB → 2737MB (−28%) for 240.7s → 269.9s
+(+12%) total. Tunable via `PI_SPILL_TERMS` and `PI_GMP_HUGE_BITS`; both default to
+engaging only at ≈1B digits and above. Below 1B digits (including 800M runs) the normal
+fast path is used unchanged — the same settings and behavior as 10M/50M runs, with no
+runtime-for-RAM trade: the large-multiply gate keeps its normal defaults, radix
+conversion uses the unrestricted parallel converter up to just under 1B digits, and no
+disk spill, GMP routing, or bounded-workspace path is activated.
 
 ### Billion-digit runs (1B)
 
 At 1B digits the root operands alone are `Q` ≈ 1.12 GB, `T` ≈ 1.12 GB, the
 numerator `D·√·Q` ≈ 1.54 GB and `√` ≈ 415 MB, so every representation copy
 and every FFT scratch buffer is a multi-GB decision. The bounded-workspace
-paths engage automatically at that scale (defaults tuned so ≤200M-digit
-behavior and timings are unchanged):
+paths engage automatically at that scale (defaults tuned so sub-1B-digit
+behavior, including 800M, uses the same normal settings and timings as 10M/50M):
 
 - **Owned Rug combines/division** (`combine_rug_owned`, `mul_div_gmp_owned`):
   operands are consumed into GMP once and dropped as soon as their last
   product is formed, instead of the previous copy-in/copy-out dispatch
   whose transient duplication exceeded the operands themselves.
 - **Blocked limb multiplication** (`mul_limbs_blocked`/`mul_limbs_window`):
-  for operands above ~256 MB the product is accumulated block-wise
+  for operands above ~512 MB (64M limbs) the product is accumulated block-wise
   (default block ≈ ¼ of the larger operand, capped at 128 MB), capping
   GMP's FFT scratch at block scale instead of ~2× the full product.
 - **Reciprocal division** (`div_mag_reciprocal`): for denominators above
-  ~256 MB, division uses a fixed-point Newton reciprocal with blocked
+  ~1 GB (128M limbs), division uses a fixed-point Newton reciprocal with blocked
   products and exact correction rounds, instead of `mpz_div` whose
   workspace reaches ~3× the denominator (~3.5 GB at 1B digits).
-- **GMP square root** at ≥150M digits (`PI_SQRT_GMP_DIGITS`): Malachite's
+- **GMP square root** at ≥1B digits (`PI_SQRT_GMP_DIGITS`): Malachite's
   `10^(2P)` power workspace alone extrapolates to ~5 GB at 1B digits.
-- **Sequential sqrt** at ≥200M digits: the overlapped sqrt thread's
+- **Sequential sqrt** at ≥1B digits: the overlapped sqrt thread's
   workspace and retained result no longer sit on top of the split peak.
 - **Disk spills, not `/tmp`**: spill files go to `.pi_spill/` in the output
   directory (or `PI_SPILL_DIR`), because `/tmp` is tmpfs on many systems —
   there a "spilled" subtree stays RAM-resident and defeats the spill.
   Spill write/read stream limbs through fixed buffers (no full-size copies).
-- **Streamed output** is automatic at ≥200M digits when `PI_OUTPUT` is
+- **Streamed output** is automatic at ≥1B digits when `PI_OUTPUT` is
   unset (to `pi_<digits>_digits.txt` in the working directory), and the
   streamed converter no longer clones the result integer or allocates the
   discarded overshoot power of 10^19.
 
-Measured at 200M digits on the i5-6500T (streamed, byte-identical SHA-256):
-before this pass 281s / 2582 MB peak; after, **279s / 1753 MB peak** (−32%
+Measured with the bounded paths forced at 200M digits on the i5-6500T (streamed, byte-identical SHA-256):
+before that pass 281s / 2582 MB peak; after, **279s / 1753 MB peak** (−32%
 peak, same runtime). Forcing the bounded paths at 50M digits measured
 1420 MB → 535 MB peak at ~2.8× runtime — the trade the defaults only take
-when the fast path no longer fits.
+when the fast path no longer fits (now only at ≥1B digits).
 
 ```bash
 # 1B digits (streamed; spills to ./.pi_spill, output to pi_1b.txt):

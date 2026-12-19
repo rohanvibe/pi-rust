@@ -38,7 +38,7 @@ OPTIONS:
 
 ENVIRONMENT:
     PI_OUTPUT=<path>  Stream computed digits to a file instead of holding
-                      them in RAM (automatic at >=200M digits; default
+                      them in RAM (automatic at >=1B digits; default
                       file is pi_<digits>_digits.txt in the cwd)
     PI_SPILL_DIR=<dir> Directory for disk-spilled tree nodes at very
                       large sizes (default: .pi_spill next to PI_OUTPUT,
@@ -102,7 +102,7 @@ fn extract_workers_flag(args: &mut Vec<String>) -> Option<usize> {
 /// directory (checked up front, before the expensive computation, so the
 /// fallback decision is made before any digits are computed).
 fn default_stream_path(digits: usize) -> Option<String> {
-    if digits < 200_000_000 {
+    if digits < 1_000_000_000 {
         return None;
     }
     let path = format!("pi_{}_digits.txt", digits);
@@ -128,7 +128,7 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
         "CPU Config    : {} worker threads on {} cores{}",
         num_workers,
         cpu_total,
-        if digits >= 200_000_000 {
+        if digits >= 1_000_000_000 {
             " (sqrt sequential at this size: keeps split peak to the tree alone)"
         } else {
             " (sqrt overlaps the split)"
@@ -140,13 +140,13 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
     let t0 = Instant::now();
     // The sqrt only depends on the precision, so normally compute it on
     // the otherwise idle core while the binary split tree is built. At
-    // >=200M digits the overlap itself becomes the problem: the sqrt
+    // >=1B digits the overlap itself becomes the problem: the sqrt
     // thread's workspace (plus its 400+ MB result, retained in the join
     // handle) stays resident through the split peak. There the sqrt is
     // a few percent of total runtime, so run it sequentially afterwards
     // and keep the split peak to the tree alone.
     let precision = digits + 10;
-    let sequential_sqrt = digits >= 200_000_000;
+    let sequential_sqrt = digits >= 1_000_000_000;
     let sqrt_handle = if sequential_sqrt {
         None
     } else {
@@ -180,7 +180,7 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
         }
     };
 
-    // Output sink: explicit PI_OUTPUT streams to that file. At >=200M
+    // Output sink: explicit PI_OUTPUT streams to that file. At >=1B
     // digits with no PI_OUTPUT, materialising the full digit string
     // (1 GB at 1B digits, plus converter workspace) is an avoidable
     // second peak after division, so stream to a default file instead
@@ -188,12 +188,12 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
     let stream_path = env::var("PI_OUTPUT").ok().or_else(|| {
         default_stream_path(digits).inspect(|p| {
             eprintln!(
-                "    [output] >=200M digits: streaming to {} instead of holding the digit string in RAM (set PI_OUTPUT to override)",
+                "    [output] >=1B digits: streaming to {} instead of holding the digit string in RAM (set PI_OUTPUT to override)",
                 p
             );
         })
     });
-    if digits >= 200_000_000 && stream_path.is_none() {
+    if digits >= 1_000_000_000 && stream_path.is_none() {
         eprintln!(
             "    [output] WARNING: no writable stream file; the full digit string will be held in RAM."
         );
@@ -595,7 +595,7 @@ fn main() {
 
 fn run_gmp_mode(digits: usize) {
     let started = Instant::now();
-    // Stream to file when PI_OUTPUT is set, or at >=200M digits (where
+    // Stream to file when PI_OUTPUT is set, or at >=1B digits (where
     // holding the full digit string in RAM is an avoidable second peak).
     let stream_path = env::var("PI_OUTPUT").ok().or_else(|| default_stream_path(digits));
     let (timing, passed, first50, written) = if let Some(ref path) = stream_path {

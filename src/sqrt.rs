@@ -8,10 +8,11 @@ use malachite::natural::Natural;
 /// Precision (in decimal digits) at or above which the square root is
 /// computed with Rug/GMP instead of Malachite. Malachite's binary
 /// exponentiation for `10^(2P)` keeps several full-size intermediates
-/// plus its FFT scratch live at once — measured ~1.1 GB peak for a
-/// 166 MB result at 200M digits, extrapolating to ~5 GB at 1B digits,
-/// which by itself can OOM the sqrt thread. GMP's pow/isqrt workspace
-/// is ~2x the result. Override with `PI_SQRT_GMP_DIGITS`.
+/// plus its FFT scratch live at once — which can OOM the sqrt thread at
+/// billion-digit scale. GMP's pow/isqrt workspace is ~2x the result.
+/// The default engages only at ≈1B+ digits; below that (including 800M)
+/// the faster normal Malachite path is used. Override with
+/// `PI_SQRT_GMP_DIGITS`.
 fn gmp_sqrt_min_digits() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -19,7 +20,7 @@ fn gmp_sqrt_min_digits() -> usize {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(150_000_000)
+            .unwrap_or(1_000_000_000)
     })
 }
 
