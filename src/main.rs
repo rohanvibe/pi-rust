@@ -2,6 +2,7 @@ mod arithmetic;
 mod gmp_engine;
 mod benchmark;
 mod binary_split;
+mod binary_split_gcd;
 mod pi;
 mod radix;
 mod search;
@@ -9,8 +10,8 @@ mod sqrt;
 
 use arithmetic::{combine_owned, combine_par, SplitNode};
 use benchmark::run_benchmark;
-use binary_split::{binary_split_range, binary_split_range_no_p};
-use pi::{compute_pi_with_sqrt, compute_pi_with_sqrt_owned, compute_pi_with_sqrt_owned_stream, verify_reference_digits, KNOWN_FIRST_50_DIGITS};
+use binary_split::{binary_split_range, binary_split_range_no_p_pow2};
+use pi::{compute_pi_with_sqrt, compute_pi_with_sqrt_owned_pow2, compute_pi_with_sqrt_owned_stream_pow2, verify_reference_digits, KNOWN_FIRST_50_DIGITS};
 use search::{format_suffix, format_surrounding, get_current_rss_mb, get_peak_rss_mb, parse_suffix_number, search_pattern_from};
 use sqrt::sqrt_chudnovsky;
 use std::env;
@@ -35,6 +36,14 @@ OPTIONS:
     --workers <N>   Set explicit worker threads (default: optimal for CPU core count)
     -h, --help      Display this help message
 
+ENVIRONMENT:
+    PI_OUTPUT=<path>  Stream computed digits to a file instead of holding
+                      them in RAM (automatic at >=200M digits; default
+                      file is pi_<digits>_digits.txt in the cwd)
+    PI_SPILL_DIR=<dir> Directory for disk-spilled tree nodes at very
+                      large sizes (default: .pi_spill next to PI_OUTPUT,
+                      or in the cwd — deliberately not /tmp)
+
 EXAMPLES:
     # Compute 10 million digits of π:
     pi_engine 10000000
@@ -57,11 +66,10 @@ fn configure_thread_pool(user_workers: Option<usize>) -> (usize, usize) {
 
     let num_workers = match user_workers {
         Some(w) if w > 0 => w,
-        // Leave one core free: the integer square root runs on a dedicated
-        // thread concurrently with the binary split, and the OS needs
-        // headroom. On a 4-core i5-6500T this selects 3 workers, which
-        // benchmarked fastest overall (and used less RAM than 4).
-        _ => std::cmp::max(1, cpu_total.saturating_sub(1)),
+        // With prime-factor cancellation and the 90 Mbit / 1-slot large-mul
+        // gate, using all cores keeps the post-sqrt split, division, and radix
+        // stages saturated while staying at ~half the baseline peak RSS.
+        _ => std::cmp::max(1, cpu_total),
     };
 
     let _ = rayon::ThreadPoolBuilder::new()
@@ -89,6 +97,24 @@ fn extract_workers_flag(args: &mut Vec<String>) -> Option<usize> {
     }
 }
 
+/// Default streamed-output path for very large runs when `PI_OUTPUT` is
+/// unset. Returns `Some` only if the file can be created in the working
+/// directory (checked up front, before the expensive computation, so the
+/// fallback decision is made before any digits are computed).
+fn default_stream_path(digits: usize) -> Option<String> {
+    if digits < 200_000_000 {
+        return None;
+    }
+    let path = format!("pi_{}_digits.txt", digits);
+    match std::fs::File::options().create(true).append(true).open(&path) {
+        Ok(f) => {
+            drop(f);
+            Some(path)
+        }
+        Err(_) => None,
+    }
+}
+
 fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
     arithmetic::relax_large_slots_for_small(digits);
     let terms = ((digits as f64) / 14.181647462725477).ceil() as u64 + 1;
@@ -99,50 +125,92 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
     println!("Digits to Calc: {}", format_suffix(digits as u64));
     println!("Chudnovsky Sum: {} terms", format_suffix(terms));
     println!(
-        "CPU Config    : {} worker threads on {} cores (1 core for overlapped sqrt + OS)",
-        num_workers, cpu_total
+        "CPU Config    : {} worker threads on {} cores{}",
+        num_workers,
+        cpu_total,
+        if digits >= 200_000_000 {
+            " (sqrt sequential at this size: keeps split peak to the tree alone)"
+        } else {
+            " (sqrt overlaps the split)"
+        }
     );
     println!("Engine        : Malachite arbitrary precision (system allocator)");
     println!("=======================================================\n");
 
     let t0 = Instant::now();
-    // The sqrt only depends on the precision, so compute it on the otherwise
-    // idle core while the binary split tree is built.
+    // The sqrt only depends on the precision, so normally compute it on
+    // the otherwise idle core while the binary split tree is built. At
+    // >=200M digits the overlap itself becomes the problem: the sqrt
+    // thread's workspace (plus its 400+ MB result, retained in the join
+    // handle) stays resident through the split peak. There the sqrt is
+    // a few percent of total runtime, so run it sequentially afterwards
+    // and keep the split peak to the tree alone.
     let precision = digits + 10;
-    let sqrt_handle = std::thread::spawn(move || {
-        let t = Instant::now();
-        let value = sqrt_chudnovsky(precision);
-        (value, t.elapsed().as_secs_f64())
-    });
+    let sequential_sqrt = digits >= 200_000_000;
+    let sqrt_handle = if sequential_sqrt {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let t = Instant::now();
+            let value = sqrt_chudnovsky(precision);
+            (value, t.elapsed().as_secs_f64())
+        }))
+    };
+    let sqrt_note = if sequential_sqrt { "" } else { ", overlapped with split" };
 
     // 1. Binary split
     print!("[1/4] Calculating {} Chudnovsky terms... ", format_suffix(terms));
     let _ = io::stdout().flush();
     let t_split = Instant::now();
-    let tree = binary_split_range_no_p(0, terms);
+    let (tree, q_pow2) = binary_split_range_no_p_pow2(0, terms);
     let split_sec = t_split.elapsed().as_secs_f64();
     println!("Done ({:.2}s)", split_sec);
     eprintln!("    [mem] after split: {:.1} MB", get_current_rss_mb());
+    crate::search::trim_allocator();
 
     // 2, 3, 4: Sqrt, Division, Radix Conversion
     print!("[2/4] Integer square root ({} precision)... ", format_suffix(digits as u64));
     let _ = io::stdout().flush();
-    let (sqrt_val, sqrt_sec) = sqrt_handle.join().expect("sqrt worker thread panicked");
+    let (sqrt_val, sqrt_sec) = match sqrt_handle {
+        Some(handle) => handle.join().expect("sqrt worker thread panicked"),
+        None => {
+            let t = Instant::now();
+            let value = sqrt_chudnovsky(precision);
+            (value, t.elapsed().as_secs_f64())
+        }
+    };
 
-    let stream_path = env::var("PI_OUTPUT").ok();
-    let (digit_count, prefix, timings, raw) = if let Some(ref path) = stream_path {
+    // Output sink: explicit PI_OUTPUT streams to that file. At >=200M
+    // digits with no PI_OUTPUT, materialising the full digit string
+    // (1 GB at 1B digits, plus converter workspace) is an avoidable
+    // second peak after division, so stream to a default file instead
+    // (falling back to the in-memory string if it is not writable).
+    let stream_path = env::var("PI_OUTPUT").ok().or_else(|| {
+        default_stream_path(digits).inspect(|p| {
+            eprintln!(
+                "    [output] >=200M digits: streaming to {} instead of holding the digit string in RAM (set PI_OUTPUT to override)",
+                p
+            );
+        })
+    });
+    if digits >= 200_000_000 && stream_path.is_none() {
+        eprintln!(
+            "    [output] WARNING: no writable stream file; the full digit string will be held in RAM."
+        );
+    }
+    let (digit_count, prefix, _timings, raw) = if let Some(ref path) = stream_path {
         // Stream digits straight to file instead of materialising the full
         // string in memory (essential for very large outputs).
         let (written, prefix, timings) =
-            compute_pi_with_sqrt_owned_stream(tree, sqrt_val, sqrt_sec, Path::new(path), 64, digits + 1)
+            compute_pi_with_sqrt_owned_stream_pow2(tree, q_pow2, sqrt_val, sqrt_sec, Path::new(path), 64, digits + 1)
                 .expect("failed to stream pi digits to file");
-        println!("Done ({:.2}s, overlapped with split)", timings.sqrt_sec);
+        println!("Done ({:.2}s{})", timings.sqrt_sec, sqrt_note);
         println!("[3/4] High-precision division... Done ({:.2}s)", timings.div_sec);
         println!("[4/4] Base-10 radix conversion (streamed to {})... Done ({:.2}s)", path, timings.convert_sec);
         (written, prefix, timings, None)
     } else {
-        let (raw, timings) = compute_pi_with_sqrt_owned(tree, sqrt_val, sqrt_sec);
-        println!("Done ({:.2}s, overlapped with split)", timings.sqrt_sec);
+        let (raw, timings) = compute_pi_with_sqrt_owned_pow2(tree, q_pow2, sqrt_val, sqrt_sec);
+        println!("Done ({:.2}s{})", timings.sqrt_sec, sqrt_note);
         println!("[3/4] High-precision division... Done ({:.2}s)", timings.div_sec);
         println!("[4/4] Base-10 radix conversion... Done ({:.2}s)", timings.convert_sec);
         let digit_count = raw.len();
@@ -285,9 +353,9 @@ fn run_search_mode(
         let mut spilled_prev: Option<std::path::PathBuf> = None;
         if accumulated_tree.is_some() && terms_completed >= binary_split::spill_min_terms() {
             let path = binary_split::spill_path();
-            if arithmetic::spill_node(accumulated_tree.as_ref().unwrap(), &path).is_ok() {
-                accumulated_tree = None;
-                spilled_prev = Some(path);
+            match arithmetic::spill_node_owned(accumulated_tree.take().unwrap(), &path) {
+                Ok(()) => spilled_prev = Some(path),
+                Err(node) => accumulated_tree = Some(node),
             }
         }
 
@@ -527,9 +595,24 @@ fn main() {
 
 fn run_gmp_mode(digits: usize) {
     let started = Instant::now();
-    let (raw, timing) = gmp_engine::compute(digits);
+    // Stream to file when PI_OUTPUT is set, or at >=200M digits (where
+    // holding the full digit string in RAM is an avoidable second peak).
+    let stream_path = env::var("PI_OUTPUT").ok().or_else(|| default_stream_path(digits));
+    let (timing, passed, first50, written) = if let Some(ref path) = stream_path {
+        let (written, prefix, timing) = gmp_engine::compute_stream(digits, Path::new(path), 64)
+            .expect("failed to stream pi digits to file");
+        let check_len = std::cmp::min(prefix.len(), KNOWN_FIRST_50_DIGITS.len());
+        let passed = prefix.as_bytes()[..check_len] == KNOWN_FIRST_50_DIGITS.as_bytes()[..check_len];
+        let first50 = prefix[..std::cmp::min(prefix.len(), 50)].to_string();
+        eprintln!("    [output] digits streamed to {}", path);
+        (timing, passed, first50, Some(written))
+    } else {
+        let (raw, timing) = gmp_engine::compute(digits);
+        let passed = verify_reference_digits(&raw);
+        let first50 = raw[..raw.len().min(50)].to_string();
+        (timing, passed, first50, None)
+    };
     let total = started.elapsed().as_secs_f64();
-    let passed = verify_reference_digits(&raw);
 
     println!("Algorithm          : Chudnovsky binary splitting + Rug/GMP");
     println!("Requested digits   : {}", format_suffix(digits as u64));
@@ -539,8 +622,11 @@ fn run_gmp_mode(digits: usize) {
     println!("Integer square root: {:.3}s", timing.sqrt);
     println!("High-precision div : {:.3}s", timing.divide);
     println!("Decimal conversion: {:.3}s", timing.convert);
+    if let (Some(path), Some(written)) = (&stream_path, written) {
+        println!("Digits written     : {} ({} bytes)", path, written);
+    }
     println!("Total elapsed      : {:.3}s", total);
     println!("Peak RSS           : {:.1} MB", get_peak_rss_mb());
     println!("Reference check    : {}", if passed { "PASSED" } else { "FAILED" });
-    println!("First 50 digits    : {}", &raw[..raw.len().min(50)]);
+    println!("First 50 digits    : {}", first50);
 }

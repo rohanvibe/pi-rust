@@ -21,7 +21,7 @@
 //!
 //! All backends produce identical output; tests assert it.
 
-use malachite::base::num::arithmetic::traits::{DivMod, DivModPrecomputed, SquareAssign};
+use malachite::base::num::arithmetic::traits::{DivMod, DivModPrecomputed, Pow, SquareAssign};
 use malachite::base::num::basic::traits::Zero;
 use malachite::base::num::conversion::traits::Digits;
 use malachite::base::num::logic::traits::SignificantBits;
@@ -77,13 +77,13 @@ const BATCH_LEVEL: usize = 16;
 /// runs where the output string alone is ~1 GiB), and is both faster and
 /// lighter than the previous all-the-way sequential variant (which also
 /// retained precomputed division data for every level).
-pub fn write_decimal_to<W: IoWrite>(n: &Natural, mut sink: W) -> io::Result<usize> {
-    if n == &Natural::ZERO {
+pub fn write_decimal_to<W: IoWrite>(n: Natural, mut sink: W) -> io::Result<usize> {
+    if n == Natural::ZERO {
         sink.write_all(b"0")?;
         return Ok(1);
     }
 
-    let powers = powers_until(n);
+    let mut powers = powers_until(&n);
     let k = powers.len();
     if k == 0 {
         let s = n.to_string();
@@ -92,7 +92,18 @@ pub fn write_decimal_to<W: IoWrite>(n: &Natural, mut sink: W) -> io::Result<usiz
     }
 
     let mut counted = CountingSink::new(sink, 0);
-    write_rec(n.clone(), k, k, &powers, false, &mut counted)?;
+    if k <= BATCH_LEVEL {
+        let s = convert_par2(n, k, k, 2, &powers, false);
+        counted.write_all(s.as_bytes())?;
+    } else {
+        // The largest power is only used for this root split; release it
+        // before recursing so it is not held alongside the child batches.
+        let top = powers.pop().unwrap();
+        let (q, r) = n.div_mod(&top);
+        drop(top);
+        write_rec(q, k - 1, k, &powers, false, &mut counted)?;
+        write_rec(r, k - 1, k, &powers, true, &mut counted)?;
+    }
     counted.flush()?;
     Ok(counted.count())
 }
@@ -109,6 +120,9 @@ fn write_rec<W: IoWrite>(
         let s = convert_par2(n, j, top_j, 2, powers, pad);
         return out.write_all(s.as_bytes());
     }
+    // `div_mod` consumes `n`, so the dividend is freed here; only the
+    // remainder `r` stays live across the left recursion (unavoidable
+    // for in-order emission).
     let (q, r) = n.div_mod(&powers[j - 1]);
     if !pad && q == Natural::ZERO {
         return write_rec(r, j - 1, top_j, powers, false, out);
@@ -123,7 +137,8 @@ const BASE: u64 = 10_000_000_000_000_000_000;
 
 /// Stop splitting once a subtree covers `19 * 2^BASE_LEVEL` digits and hand
 /// the chunk to malachite's converter.
-const BASE_LEVEL: usize = 13;
+const BASE_LEVEL: usize = 15;
+
 /// Start using rayon at this level. Lower levels are too small to be worth
 /// scheduling.
 const PAR_LEVEL: usize = 9;
@@ -135,6 +150,7 @@ const PAR_LEVEL: usize = 9;
 /// * `dc` — sequential divide-and-conquer.
 /// * `limbs` — malachite's optimized base-10^19 limb converter.
 /// * anything else — malachite's built-in converter.
+#[allow(dead_code)]
 pub fn to_decimal_string(n: &Natural) -> String {
     match std::env::var("PI_RADIX").as_deref() {
         Ok("pdc") => to_decimal_string_pdc(n),
@@ -148,10 +164,219 @@ pub fn to_decimal_string(n: &Natural) -> String {
         // billion-digit scale. `PI_RADIX=pdc2` selects the bounded
         // parallel variant explicitly at any size.
         _ if (4_000_000..=212_000_000).contains(&n.significant_bits()) => {
-            to_decimal_string_pdc2_fast(n)
+            to_decimal_string_fast_owned(n.clone())
         }
         _ => to_decimal_string_std(n),
     }
+}
+
+/// Owned-input counterpart of [`to_decimal_string`]. The divide-and-conquer
+/// converters consume the input instead of cloning it before the first split,
+/// removing a full input-sized copy from conversion peak memory and time.
+pub fn to_decimal_string_owned(n: Natural) -> String {
+    match std::env::var("PI_RADIX").as_deref() {
+        Ok("pdc") => to_decimal_string_pdc_owned(n),
+        Ok("pdc2") => to_decimal_string_pdc2_owned(n),
+        Ok("dc") => {
+            let s = to_decimal_string_dc(&n);
+            drop(n);
+            s
+        }
+        Ok("limbs") => {
+            let s = to_decimal_string_limbs(&n);
+            drop(n);
+            s
+        }
+        _ if (4_000_000..=212_000_000).contains(&n.significant_bits()) => {
+            to_decimal_string_fast_owned(n)
+        }
+        _ => {
+            let s = to_decimal_string_std(&n);
+            drop(n);
+            s
+        }
+    }
+}
+
+/// Computes `(q, r) = n.div_mod(10^m)` using `10^m = 5^m * 2^m`.
+///
+/// `pow5` must equal `5^m` and `div5_data` must be `Natural::precompute_div_mod_data(&pow5)`.
+/// Reuses `n`'s limb buffer in-place for the remainder.
+fn div_mod_pow10<D>(n: Natural, m: u64, pow5: &Natural, div5_data: Option<&D>) -> (Natural, Natural)
+where
+    for<'a> Natural:
+        DivModPrecomputed<&'a Natural, Data = D, DivOutput = Natural, ModOutput = Natural>,
+{
+    let word_shift = (m / 64) as usize;
+    let bit_shift = (m % 64) as u32;
+    let mut limbs = n.into_limbs_asc();
+    if limbs.len() <= word_shift {
+        return (Natural::ZERO, Natural::from_owned_limbs_asc(limbs));
+    }
+
+    let n_hi = if bit_shift == 0 {
+        Natural::from_owned_limbs_asc(limbs.split_off(word_shift))
+    } else {
+        let mut hi = Vec::with_capacity(limbs.len() - word_shift);
+        let inv_shift = 64 - bit_shift;
+        for i in word_shift..(limbs.len() - 1) {
+            hi.push((limbs[i] >> bit_shift) | (limbs[i + 1] << inv_shift));
+        }
+        hi.push(limbs[limbs.len() - 1] >> bit_shift);
+        Natural::from_owned_limbs_asc(hi)
+    };
+
+    if &n_hi < pow5 {
+        if bit_shift == 0 {
+            limbs.extend_from_slice(n_hi.as_limbs_asc());
+        }
+        return (Natural::ZERO, Natural::from_owned_limbs_asc(limbs));
+    }
+
+    let (q, r_hi) = if let Some(data) = div5_data {
+        n_hi.div_mod_precomputed(pow5, data)
+    } else {
+        n_hi.div_mod(pow5)
+    };
+    let r_hi_limbs = r_hi.as_limbs_asc();
+    if bit_shift == 0 {
+        limbs.extend_from_slice(r_hi_limbs);
+    } else {
+        let lo_top = limbs[word_shift] & ((1u64 << bit_shift) - 1);
+        limbs.truncate(word_shift);
+        if r_hi_limbs.is_empty() {
+            if lo_top != 0 {
+                limbs.push(lo_top);
+            }
+        } else {
+            let inv_shift = 64 - bit_shift;
+            let mut carry = lo_top;
+            for &rl in r_hi_limbs {
+                limbs.push((rl << bit_shift) | carry);
+                carry = rl >> inv_shift;
+            }
+            if carry != 0 {
+                limbs.push(carry);
+            }
+        }
+    }
+    (q, Natural::from_owned_limbs_asc(limbs))
+}
+
+fn collect_fast_chunks<D>(
+    n: Natural,
+    level: usize,
+    entries: &[(Natural, u64, Option<D>)],
+    chunk_digits: usize,
+    pad: bool,
+    out: &mut Vec<(String, usize)>,
+) where
+    D: Send + Sync,
+    for<'a> Natural:
+        DivModPrecomputed<&'a Natural, Data = D, DivOutput = Natural, ModOutput = Natural>,
+{
+    if level == 0 {
+        let s = n.to_string();
+        let pad_to = if pad { chunk_digits } else { 0 };
+        out.push((s, pad_to));
+        return;
+    }
+
+    let (pow5, exp, data) = &entries[level - 1];
+    let (q, r) = div_mod_pow10(n, *exp, pow5, data.as_ref());
+    if q == Natural::ZERO {
+        if !pad {
+            collect_fast_chunks(r, level - 1, entries, chunk_digits, false, out);
+            return;
+        }
+        out.push((String::new(), chunk_digits << (level - 1)));
+        collect_fast_chunks(r, level - 1, entries, chunk_digits, true, out);
+        return;
+    }
+
+    let (mut left, mut right) = rayon::join(
+        || {
+            let mut v = Vec::new();
+            collect_fast_chunks(q, level - 1, entries, chunk_digits, pad, &mut v);
+            v
+        },
+        || {
+            let mut v = Vec::new();
+            collect_fast_chunks(r, level - 1, entries, chunk_digits, true, &mut v);
+            v
+        },
+    );
+    out.append(&mut left);
+    out.append(&mut right);
+}
+
+/// Parallel balanced decimal converter splitting by `10^m = 5^m * 2^m`.
+pub fn to_decimal_string_fast_owned(n: Natural) -> String {
+    let bits = n.significant_bits();
+    if bits < 500_000 {
+        return n.to_string();
+    }
+
+    let est_digits = (bits * 30103 / 100_000) + 1;
+    let depth: usize = if let Ok(v) = std::env::var("PI_RADIX_DEPTH") {
+        v.parse().unwrap_or(4).clamp(1, 6)
+    } else if est_digits < 4_000_000 {
+        3
+    } else if est_digits < 25_000_000 {
+        4
+    } else {
+        5
+    };
+    let num_chunks = 1u64 << depth;
+    let chunk_digits = (est_digits / num_chunks).max(1);
+
+    let mut pow5 = Vec::with_capacity(depth);
+    let mut p = Natural::from(5u32).pow(chunk_digits);
+    for idx in 0..depth {
+        if idx + 1 == depth {
+            pow5.push(p);
+            break;
+        }
+        let next = &p * &p;
+        pow5.push(p);
+        p = next;
+    }
+
+    use rayon::prelude::*;
+    // Skip expensive Newton/Barrett inverse precomputation on the top 2 levels,
+    // which are only divided 1 and 2 times respectively.
+    let entries: Vec<(Natural, u64, _)> = pow5
+        .into_par_iter()
+        .enumerate()
+        .map(|(j, p)| {
+            let exp = chunk_digits << j;
+            let data = if j + 2 < depth {
+                Some(Natural::precompute_div_mod_data(&p))
+            } else {
+                None
+            };
+            (p, exp, data)
+        })
+        .collect();
+
+    let mut chunks = Vec::with_capacity(num_chunks as usize);
+    collect_fast_chunks(n, depth, &entries, chunk_digits as usize, false, &mut chunks);
+    drop(entries);
+
+    let total_len: usize = chunks.iter().map(|(s, pad_to)| s.len().max(*pad_to)).sum();
+    let mut result = String::with_capacity(total_len);
+    for (s, pad_to) in chunks {
+        if s.len() < pad_to {
+            let zeros = pad_to - s.len();
+            let new_len = result.len() + zeros;
+            // Safety: pushing ASCII '0' bytes keeps UTF-8 valid.
+            unsafe {
+                result.as_mut_vec().resize(new_len, b'0');
+            }
+        }
+        result.push_str(&s);
+    }
+    result
 }
 
 /// Malachite's built-in decimal converter.
@@ -183,9 +408,26 @@ pub fn to_decimal_string_limbs(n: &Natural) -> String {
 fn powers_until(n: &Natural) -> Vec<Natural> {
     let mut powers = Vec::new();
     let mut power = Natural::from(BASE);
-    while power.cmp(n) != Ordering::Greater {
-        powers.push(power.clone());
-        power.square_assign();
+    let n_bits = n.significant_bits();
+    loop {
+        if power.cmp(n) != Ordering::Greater {
+            // Squaring roughly doubles the bit length. If the square would
+            // certainly exceed `n`, stop instead of allocating the overshoot
+            // power (up to 2x the input size) only to discard it — at 1B
+            // digits that transient was ~830 MB.
+            if power.significant_bits().saturating_mul(2) > n_bits + 1 {
+                powers.push(power);
+                break;
+            }
+            // Compute the square as a new value and move `power` into the
+            // table: avoids holding a clone of `power` alongside `power`
+            // while `square_assign` runs.
+            let next = &power * &power;
+            powers.push(power);
+            power = next;
+        } else {
+            break;
+        }
     }
     powers
 }
@@ -243,12 +485,17 @@ pub fn to_decimal_string_dc(n: &Natural) -> String {
 ///
 /// Splits by powers of `10^19`, stops at `BASE_LEVEL` and lets malachite
 /// convert each chunk, and converts the two halves of a split concurrently.
+#[allow(dead_code)]
 pub fn to_decimal_string_pdc(n: &Natural) -> String {
-    if n == &Natural::ZERO {
+    to_decimal_string_pdc_owned(n.clone())
+}
+
+fn to_decimal_string_pdc_owned(n: Natural) -> String {
+    if n == Natural::ZERO {
         return "0".to_string();
     }
 
-    let vals = powers_until(n);
+    let vals = powers_until(&n);
     let k = vals.len();
     if k == 0 {
         return n.to_string();
@@ -261,7 +508,7 @@ pub fn to_decimal_string_pdc(n: &Natural) -> String {
         .map(|p| (p.clone(), Natural::precompute_div_mod_data(p)))
         .collect();
 
-    convert_par(n.clone(), k, &entries, false)
+    convert_par(n, k, &entries, false)
 }
 
 fn convert_par<D>(n: Natural, j: usize, entries: &[(Natural, D)], pad: bool) -> String
@@ -331,16 +578,21 @@ where
 /// conversion improvement measured at 50M digits), so this backend is
 /// opt-in (`PI_RADIX=pdc2`) rather than the default; the streaming writer
 /// reuses the same splitting inside bounded-size batches.
+#[allow(dead_code)]
 pub fn to_decimal_string_pdc2(n: &Natural) -> String {
-    if n == &Natural::ZERO {
+    to_decimal_string_pdc2_owned(n.clone())
+}
+
+fn to_decimal_string_pdc2_owned(n: Natural) -> String {
+    if n == Natural::ZERO {
         return "0".to_string();
     }
-    let vals = powers_until(n);
+    let vals = powers_until(&n);
     let k = vals.len();
     if k == 0 {
         return n.to_string();
     }
-    convert_par2(n.clone(), k, k, 2, &vals, false)
+    convert_par2(n, k, k, 2, &vals, false)
 }
 
 /// Unrestricted-parallel variant of [`to_decimal_string_pdc2`]: every
@@ -351,16 +603,22 @@ pub fn to_decimal_string_pdc2(n: &Natural) -> String {
 /// for inputs up to ~64M digits (212M bits) where the trade is worthwhile.
 /// Larger inputs use the sequential converter (or the bounded `pdc2` when
 /// explicitly selected), which needs no such workspace headroom.
+#[allow(dead_code)]
 pub fn to_decimal_string_pdc2_fast(n: &Natural) -> String {
-    if n == &Natural::ZERO {
+    to_decimal_string_pdc2_fast_owned(n.clone())
+}
+
+#[allow(dead_code)]
+fn to_decimal_string_pdc2_fast_owned(n: Natural) -> String {
+    if n == Natural::ZERO {
         return "0".to_string();
     }
-    let vals = powers_until(n);
+    let vals = powers_until(&n);
     let k = vals.len();
     if k == 0 {
         return n.to_string();
     }
-    convert_par2(n.clone(), k, k, 0, &vals, false)
+    convert_par2(n, k, k, 0, &vals, false)
 }
 
 fn convert_par2(
@@ -437,7 +695,7 @@ mod tests {
         for n in values {
             let expected = to_decimal_string_std(&n);
             let mut buf: Vec<u8> = Vec::new();
-            let written = write_decimal_to(&n, &mut buf).unwrap();
+            let written = write_decimal_to(n, &mut buf).unwrap();
             assert_eq!(written, expected.len(), "written count mismatch");
             assert_eq!(buf, expected.as_bytes(), "streamed digits mismatch");
         }

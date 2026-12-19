@@ -5,14 +5,59 @@ use malachite::natural::Natural;
 ///
 /// This is the integer square root used by the Chudnovsky formula:
 /// `pi = (Q * 426880 * sqrt(10005)) / T`.
+/// Precision (in decimal digits) at or above which the square root is
+/// computed with Rug/GMP instead of Malachite. Malachite's binary
+/// exponentiation for `10^(2P)` keeps several full-size intermediates
+/// plus its FFT scratch live at once — measured ~1.1 GB peak for a
+/// 166 MB result at 200M digits, extrapolating to ~5 GB at 1B digits,
+/// which by itself can OOM the sqrt thread. GMP's pow/isqrt workspace
+/// is ~2x the result. Override with `PI_SQRT_GMP_DIGITS`.
+fn gmp_sqrt_min_digits() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("PI_SQRT_GMP_DIGITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(150_000_000)
+    })
+}
+
+fn sqrt_chudnovsky_gmp(precision: usize) -> Natural {
+    use rug::{integer::Order, ops::Pow, Integer as RugInteger};
+    let shift = (2 * precision) as u32;
+    let t0 = std::time::Instant::now();
+    // 10005 * 10^(2P) = (10005 * 5^(2P)) << (2P), avoiding 2P zero bits in pow/mul.
+    let mut target = RugInteger::from(5).pow(shift);
+    let pow_sec = t0.elapsed().as_secs_f64();
+    target *= 10_005u32;
+    target <<= shift;
+    let t1 = std::time::Instant::now();
+    let s = target.sqrt();
+    eprintln!(
+        "    [sqrt profile] 5^2P pow (GMP): {:.3}s | isqrt (GMP): {:.3}s",
+        pow_sec,
+        t1.elapsed().as_secs_f64()
+    );
+    Natural::from_owned_limbs_asc(s.to_digits::<u64>(Order::Lsf))
+}
+
 #[inline]
 pub fn sqrt_chudnovsky(precision: usize) -> Natural {
+    if precision >= gmp_sqrt_min_digits()
+        && precision <= (u32::MAX as usize) / 2
+    {
+        return sqrt_chudnovsky_gmp(precision);
+    }
+    let shift = 2 * precision as u64;
     let t0 = std::time::Instant::now();
-    let p = Natural::from(10u32).pow(2 * precision as u64);
+    let mut target = Natural::from(5u32).pow(shift);
     let pow_sec = t0.elapsed().as_secs_f64();
 
     let t1 = std::time::Instant::now();
-    let target = Natural::from(10005u32) * p;
+    // 10005 * 10^(2P) = (10005 * 5^(2P)) << (2P), avoiding 2P zero bits during pow/mul.
+    target *= Natural::from(10005u32);
+    let target = target << shift;
     let mul_sec = t1.elapsed().as_secs_f64();
 
     let t2 = std::time::Instant::now();
@@ -20,7 +65,7 @@ pub fn sqrt_chudnovsky(precision: usize) -> Natural {
     let sqrt_algo_sec = t2.elapsed().as_secs_f64();
 
     eprintln!(
-        "    [sqrt profile] 10^2P pow: {:.3}s | mul 10005: {:.3}s | isqrt: {:.3}s",
+        "    [sqrt profile] 5^2P pow: {:.3}s | mul+shl: {:.3}s | isqrt: {:.3}s",
         pow_sec, mul_sec, sqrt_algo_sec
     );
     s

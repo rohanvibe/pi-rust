@@ -1,6 +1,6 @@
 use crate::arithmetic::{
-    combine_final_owned, combine_final_par, combine_owned, combine_par, leaf_block, load_node,
-    spill_node, SplitNode,
+    combine_final_owned, combine_final_par_owned, combine_owned, combine_par_owned, leaf_block,
+    load_node, spill_node_owned, SplitNode,
 };
 
 /// Recursively builds the Chudnovsky tree.
@@ -17,12 +17,12 @@ const LEAF_BLOCK: u64 = 256;
 fn combine_dispatch(left: SplitNode, right: SplitNode, need_p: bool, len: u64) -> SplitNode {
     if need_p {
         if len > 32768 {
-            combine_par(&left, &right)
+            combine_par_owned(left, right)
         } else {
             combine_owned(left, right)
         }
     } else if len > 32768 {
-        combine_final_par(&left, &right)
+        combine_final_par_owned(left, right)
     } else {
         combine_final_owned(left, right)
     }
@@ -47,10 +47,43 @@ pub(crate) fn spill_min_terms() -> u64 {
     })
 }
 
+/// Directory holding spill files. This must be a real disk filesystem:
+/// spilling exists to trade RAM for disk, but `/tmp` is tmpfs (RAM-backed)
+/// on many systems — there the "spilled" subtree stays resident in memory
+/// (and counts against the cgroup limit), defeating the spill and, at
+/// billion-digit scale, filling small tmpfs mounts outright. Default: a
+/// `.pi_spill` directory next to the output file (`PI_OUTPUT`'s directory)
+/// or in the working directory; override with `PI_SPILL_DIR`. Falls back
+/// to the system temp dir only if the directory cannot be created.
+fn spill_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::var_os("PI_SPILL_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("PI_OUTPUT").map(|o| {
+                    std::path::Path::new(&o)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                })
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = base.join(".pi_spill");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            dir
+        } else {
+            std::env::temp_dir()
+        }
+    })
+    .clone()
+}
+
 pub(crate) fn spill_path() -> std::path::PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    spill_dir().join(format!(
         "pi_engine_spill_{}_{}.bin",
         std::process::id(),
         n
@@ -76,19 +109,23 @@ fn split(a: u64, b: u64, need_p: bool) -> SplitNode {
     if len >= spill_min_terms() {
         let left = split(a, mid, true);
         let path = spill_path();
-        if spill_node(&left, &path).is_ok() {
-            drop(left);
-            let right = split(mid, b, need_p);
-            let left = load_node(&path).expect("spill reload failed (disk error)");
-            let _ = std::fs::remove_file(&path);
-            return if need_p {
-                combine_owned(left, right)
-            } else {
-                combine_final_owned(left, right)
-            };
+        match spill_node_owned(left, &path) {
+            Ok(()) => {
+                let right = split(mid, b, need_p);
+                let left = load_node(&path).expect("spill reload failed (disk error)");
+                let _ = std::fs::remove_file(&path);
+                return if need_p {
+                    combine_owned(left, right)
+                } else {
+                    combine_final_owned(left, right)
+                };
+            }
+            Err(left) => {
+                // Spill failed; the left child was handed back intact.
+                let right = split(mid, b, need_p);
+                return combine_dispatch(left, right, need_p, len);
+            }
         }
-        let right = split(mid, b, need_p);
-        return combine_dispatch(left, right, need_p, len);
     }
 
     let (left, right) = if len <= 2048 {
@@ -115,6 +152,26 @@ pub fn binary_split_range(a: u64, b: u64) -> SplitNode {
 /// form the parent's `P`. Therefore, when the root `P` is not needed, the
 /// right child's `P` is not needed either — recursively, all the way down the
 /// right spine.
+#[allow(dead_code)]
 pub fn binary_split_range_no_p(a: u64, b: u64) -> SplitNode {
-    split(a, b, false)
+    let (mut node, q_pow2) = binary_split_range_no_p_pow2(a, b);
+    if q_pow2 > 0 {
+        node.q <<= q_pow2;
+    }
+    node
+}
+
+/// Same as [`binary_split_range_no_p`], but returns `(node, q_pow2)` with
+/// powers of 2 kept factored out of `node.q` (true `Q = node.q << q_pow2`).
+/// Uses prime-factor cancellation automatically below the disk-spill threshold.
+pub fn binary_split_range_no_p_pow2(a: u64, b: u64) -> (SplitNode, u64) {
+    let len = b.saturating_sub(a);
+    let use_gcd = std::env::var_os("PI_NO_GCD").is_none()
+        && len >= 4_096
+        && len < spill_min_terms();
+    if use_gcd {
+        crate::binary_split_gcd::binary_split_range_no_p_pow2(a, b)
+    } else {
+        (split(a, b, false), 0)
+    }
 }

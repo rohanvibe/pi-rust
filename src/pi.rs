@@ -46,14 +46,17 @@ pub fn compute_pi_with_sqrt(
     // 2. Division stage
     let t_div = Instant::now();
     let t_num_start = Instant::now();
-    let scaled_sqrt = Natural::from(D) * sqrt_val;
+    let mut scaled_sqrt = sqrt_val;
+    scaled_sqrt *= Natural::from(D);
     let numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &tree.q);
+    drop(scaled_sqrt);
     let num_sec = t_num_start.elapsed().as_secs_f64();
 
     let t_divide_start = Instant::now();
     // Integer division truncates toward zero, matching the fixed-point
     // Chudnovsky evaluation.
     let pi_int = crate::arithmetic::div_dispatch(&numerator, &tree.t);
+    drop(numerator);
     let divide_sec = t_divide_start.elapsed().as_secs_f64();
     let div_sec = t_div.elapsed().as_secs_f64();
     eprintln!(
@@ -66,7 +69,7 @@ pub fn compute_pi_with_sqrt(
 
     // 3. Decimal Radix Conversion
     let t_conv = Instant::now();
-    let raw = radix::to_decimal_string(&pi_nat);
+    let raw = radix::to_decimal_string_owned(pi_nat);
     let convert_sec = t_conv.elapsed().as_secs_f64();
     eprintln!("    [mem] after convert: {:.1} MB", get_current_rss_mb());
 
@@ -86,8 +89,18 @@ pub fn compute_pi_with_sqrt(
 /// the numerator is formed, lowering peak RSS during the division without
 /// changing the result. Returns the integer part of Pi as a `Natural` plus the
 /// division timings.
+#[allow(dead_code)]
 pub fn compute_pi_natural(
     tree: SplitNode,
+    sqrt_val: Natural,
+    sqrt_sec: f64,
+) -> (Natural, PiStageTimings) {
+    compute_pi_natural_pow2(tree, 0, sqrt_val, sqrt_sec)
+}
+
+pub fn compute_pi_natural_pow2(
+    tree: SplitNode,
+    q_pow2: u64,
     sqrt_val: Natural,
     sqrt_sec: f64,
 ) -> (Natural, PiStageTimings) {
@@ -96,20 +109,36 @@ pub fn compute_pi_natural(
     // 2. Division stage
     let t_div = Instant::now();
     let t_num_start = Instant::now();
-    // `q` is moved into the product and released immediately afterwards, so it
-    // is not resident during the (large) division below.
-    let scaled_sqrt = Natural::from(D) * sqrt_val;
-    let numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &q);
+    let mut scaled_sqrt = sqrt_val;
+    scaled_sqrt *= Natural::from(D);
     let num_sec = t_num_start.elapsed().as_secs_f64();
-    eprintln!("    [mem] after numerator: {:.1} MB", get_current_rss_mb());
 
     let t_divide_start = Instant::now();
-    let pi_int = crate::arithmetic::div_dispatch(&numerator, &t);
+    let pi_int = if crate::arithmetic::mul_wants_gmp(&scaled_sqrt, &q) {
+        // Huge sizes: consume the operands into Rug/GMP one at a time
+        // (see `mul_div_gmp_owned`).
+        let q_full = if q_pow2 > 0 { q << q_pow2 } else { q };
+        let pi_int = crate::arithmetic::mul_div_gmp_owned(scaled_sqrt, q_full, t);
+        eprintln!("    [mem] after numerator+divide (GMP): {:.1} MB", get_current_rss_mb());
+        pi_int
+    } else {
+        // Multiply without trailing zero bits from `q_pow2`, then shift left.
+        let mut numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &q);
+        drop(scaled_sqrt);
+        drop(q);
+        if q_pow2 > 0 {
+            numerator <<= q_pow2;
+        }
+        eprintln!("    [mem] after numerator: {:.1} MB", get_current_rss_mb());
+        let pi_int = crate::arithmetic::div_dispatch(&numerator, &t);
+        drop(numerator);
+        pi_int
+    };
     let divide_sec = t_divide_start.elapsed().as_secs_f64();
     eprintln!("    [mem] after divide: {:.1} MB", get_current_rss_mb());
     let div_sec = t_div.elapsed().as_secs_f64();
     eprintln!(
-        "    [div profile] numerator (sqrt * Q): {:.3}s | divide (num / T): {:.3}s",
+        "    [div profile] scaled_sqrt: {:.3}s | numerator+divide: {:.3}s",
         num_sec, divide_sec
     );
 
@@ -129,16 +158,27 @@ pub fn compute_pi_natural(
 /// Same as [`compute_pi_with_sqrt`], but consumes the tree so the huge `Q`
 /// numerator factor can be freed as soon as the numerator is formed. This
 /// lowers peak RSS during the division stage without changing the result.
+#[allow(dead_code)]
 pub fn compute_pi_with_sqrt_owned(
     tree: SplitNode,
     sqrt_val: Natural,
     sqrt_sec: f64,
 ) -> (String, PiStageTimings) {
-    let (pi_nat, mut timings) = compute_pi_natural(tree, sqrt_val, sqrt_sec);
+    compute_pi_with_sqrt_owned_pow2(tree, 0, sqrt_val, sqrt_sec)
+}
+
+pub fn compute_pi_with_sqrt_owned_pow2(
+    tree: SplitNode,
+    q_pow2: u64,
+    sqrt_val: Natural,
+    sqrt_sec: f64,
+) -> (String, PiStageTimings) {
+    let (pi_nat, mut timings) = compute_pi_natural_pow2(tree, q_pow2, sqrt_val, sqrt_sec);
+    crate::search::trim_allocator();
 
     // 3. Decimal Radix Conversion
     let t_conv = Instant::now();
-    let raw = radix::to_decimal_string(&pi_nat);
+    let raw = radix::to_decimal_string_owned(pi_nat);
     let convert_sec = t_conv.elapsed().as_secs_f64();
     timings.convert_sec = convert_sec;
     eprintln!("    [mem] after convert: {:.1} MB", get_current_rss_mb());
@@ -160,6 +200,7 @@ pub fn compute_pi_with_sqrt_owned(
 ///
 /// Returns `(digits_written, prefix, timings)` where `prefix` holds the first
 /// `prefix_cap` digits (suitable for reference verification).
+#[allow(dead_code)]
 pub fn compute_pi_with_sqrt_owned_stream(
     tree: SplitNode,
     sqrt_val: Natural,
@@ -168,13 +209,30 @@ pub fn compute_pi_with_sqrt_owned_stream(
     prefix_cap: usize,
     limit: usize,
 ) -> io::Result<(usize, String, PiStageTimings)> {
-    let (pi_nat, mut timings) = compute_pi_natural(tree, sqrt_val, sqrt_sec);
+    compute_pi_with_sqrt_owned_stream_pow2(tree, 0, sqrt_val, sqrt_sec, path, prefix_cap, limit)
+}
 
-    // 3. Decimal Radix Conversion — streamed to file.
+pub fn compute_pi_with_sqrt_owned_stream_pow2(
+    tree: SplitNode,
+    q_pow2: u64,
+    sqrt_val: Natural,
+    sqrt_sec: f64,
+    path: &Path,
+    prefix_cap: usize,
+    limit: usize,
+) -> io::Result<(usize, String, PiStageTimings)> {
+    let (pi_nat, mut timings) = compute_pi_natural_pow2(tree, q_pow2, sqrt_val, sqrt_sec);
+    crate::search::trim_allocator();
+
+    // 3. Decimal Radix Conversion — streamed to file. `pi_nat` is moved
+    // into the writer (no 415 MB clone at 1B digits kept alive alongside).
     let t_conv = Instant::now();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let file = File::create(path)?;
     let mut sink = CountingSink::new(file, prefix_cap);
-    let written = radix::write_decimal_to(&pi_nat, &mut sink)?;
+    let written = radix::write_decimal_to(pi_nat, &mut sink)?;
     let prefix = String::from_utf8_lossy(sink.prefix()).to_string();
     drop(sink); // close the file handle held by CountingSink
     let convert_sec = t_conv.elapsed().as_secs_f64();
@@ -186,7 +244,7 @@ pub fn compute_pi_with_sqrt_owned_stream(
     f.set_len(limit as u64)?;
     drop(f);
 
-    Ok((written, prefix, timings))
+    Ok((written.min(limit), prefix, timings))
 }
 
 /// Verifies whether the computed decimal string matches the trusted reference digits of Pi.

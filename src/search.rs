@@ -133,6 +133,23 @@ pub fn get_peak_rss_mb() -> f64 {
 }
 
 
+/// Returns freed pages at the top of the main malloc arena to the OS
+/// (Linux/glibc). After a stage that freed multi-hundred-MB blocks, this
+/// drops the *current* RSS so those pages are not counted against the
+/// process while the next stage allocates (the high-water mark is
+/// unaffected, as it should be). Per-thread rayon arenas are not trimmed
+/// by `malloc_trim`, but their large blocks go through mmap and are
+/// already returned on free.
+pub fn trim_allocator() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 pub fn get_current_rss_mb() -> f64 {
     if let Ok(content) = std::fs::read_to_string("/proc/self/status") {
         for line in content.lines() {

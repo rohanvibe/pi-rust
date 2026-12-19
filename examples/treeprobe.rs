@@ -1,7 +1,11 @@
 #[path = "../src/arithmetic.rs"]
 mod arithmetic;
+#[path = "../src/binary_split_gcd.rs"]
+mod binary_split_gcd;
 #[path = "../src/binary_split.rs"]
 mod binary_split;
+#[path = "../src/search.rs"]
+mod search;
 
 use binary_split::binary_split_range_no_p;
 use malachite::base::num::logic::traits::SignificantBits;

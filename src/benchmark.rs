@@ -1,5 +1,5 @@
-use crate::binary_split::binary_split_range_no_p;
-use crate::pi::{compute_pi_with_sqrt_owned, verify_reference_digits};
+use crate::binary_split::binary_split_range_no_p_pow2;
+use crate::pi::{compute_pi_with_sqrt_owned_pow2, verify_reference_digits};
 use crate::search::{format_suffix, get_peak_rss_mb, search_pattern};
 use crate::sqrt::sqrt_chudnovsky;
 use std::time::Instant;
@@ -43,7 +43,7 @@ pub fn run_benchmark(digits: usize, num_workers: usize, pattern: Option<&str>) {
     // Stage 1: Binary Splitting
     print!("[Stage 1/{}] Running Chudnovsky Parallel Binary Split... ", total_stages);
     let t_split = Instant::now();
-    let tree = binary_split_range_no_p(0, terms);
+    let (tree, q_pow2) = binary_split_range_no_p_pow2(0, terms);
     let split_sec = t_split.elapsed().as_secs_f64();
     let terms_per_sec = (terms as f64) / split_sec;
     println!("Done ({:.3}s | {:.0} terms/sec)", split_sec, terms_per_sec);
@@ -51,7 +51,7 @@ pub fn run_benchmark(digits: usize, num_workers: usize, pattern: Option<&str>) {
     // Stage 2, 3, 4: Sqrt, Division, ToString
     print!("[Stage 2/{}] Computing Integer Sqrt... ", total_stages);
     let (sqrt_val, sqrt_sec) = sqrt_handle.join().expect("sqrt worker thread panicked");
-    let (raw, timings) = compute_pi_with_sqrt_owned(tree, sqrt_val, sqrt_sec);
+    let (raw, timings) = compute_pi_with_sqrt_owned_pow2(tree, q_pow2, sqrt_val, sqrt_sec);
     println!("Done ({:.3}s, overlapped with split)", timings.sqrt_sec);
 
     println!("[Stage 3/{}] Performing High-Precision Division... Done ({:.3}s)", total_stages, timings.div_sec);
