@@ -140,21 +140,40 @@ pub fn compute_pi_natural_pow2(
         }
         pi_int
     } else {
-        // Multiply without trailing zero bits from `q_pow2`, then shift left.
+        use malachite::base::num::arithmetic::traits::{Sign, UnsignedAbs};
+        use malachite::base::num::logic::traits::SignificantBits;
+        // Truncate excess low bits of `t` (and correspondingly `numerator`):
+        // the quotient only needs `scaled_sqrt.significant_bits() + 192` bits.
+        // This shrinks `t` (~19% at 50M digits) and avoids materializing the
+        // full `q_pow2` trailing zero shift.
+        let t_bits = t.significant_bits();
+        let needed_bits = scaled_sqrt.significant_bits().saturating_add(192);
+        let drop_bits = t_bits.saturating_sub(needed_bits);
+        let t_neg = t.sign() == std::cmp::Ordering::Less;
+        let mut t_mag = t.unsigned_abs();
+        if drop_bits > 0 {
+            t_mag >>= drop_bits;
+        }
         let mut numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &q);
         let mul_sec = t_divide_start.elapsed().as_secs_f64();
         if crate::search::mem_trace() {
             eprintln!(
-                "    [mem] after numerator mul: {:.1} MB (peak so far {:.1} MB) at {:.3}s",
+                "    [mem] after numerator mul: {:.1} MB (peak so far {:.1} MB) at {:.3}s (drop_bits={})",
                 get_current_rss_mb(),
                 crate::search::get_peak_rss_mb(),
-                mul_sec
+                mul_sec,
+                drop_bits
             );
         }
         drop(scaled_sqrt);
         drop(q);
-        if q_pow2 > 0 {
-            numerator <<= q_pow2;
+        if q_pow2 >= drop_bits {
+            let net_shl = q_pow2 - drop_bits;
+            if net_shl > 0 {
+                numerator <<= net_shl;
+            }
+        } else {
+            numerator >>= drop_bits - q_pow2;
         }
         if crate::search::mem_trace() {
             eprintln!(
@@ -164,7 +183,14 @@ pub fn compute_pi_natural_pow2(
             );
         }
         let t_div_only = Instant::now();
-        let pi_int = crate::arithmetic::div_dispatch(numerator, &t);
+        let mut mag = numerator;
+        mag /= &t_mag;
+        drop(t_mag);
+        let pi_int = if t_neg {
+            -malachite::Integer::from(mag)
+        } else {
+            malachite::Integer::from(mag)
+        };
         if crate::search::mem_trace() {
             eprintln!(
                 "    [mem] division alone: {:.3}s (peak so far {:.1} MB)",
@@ -293,6 +319,111 @@ pub fn compute_pi_with_sqrt_owned_stream_pow2(
     drop(f);
 
     Ok((written.min(limit), prefix, timings))
+}
+
+/// Native Rug/GMP fixed-point division stage with precision truncation:
+/// `pi = floor(D * sqrt * (Q << q_pow2) / T)`.
+/// Zero Malachite<->GMP copies and no trailing-zero materialization.
+pub fn compute_pi_gmp_pow2(
+    tree: crate::binary_split_gcd::GmpSplitNode,
+    q_pow2: u64,
+    mut scaled_sqrt: rug::Integer,
+) -> (rug::Integer, f64) {
+    let crate::binary_split_gcd::GmpSplitNode { q, mut t, .. } = tree;
+    let t_div = Instant::now();
+    scaled_sqrt *= D as u32;
+
+    // Truncate excess low bits of `t` (and correspondingly `numerator`):
+    // quotient only needs `scaled_sqrt.significant_bits() + 192` bits.
+    let t_bits = t.significant_bits() as u64;
+    let needed_bits = (scaled_sqrt.significant_bits() as u64).saturating_add(192);
+    let drop_bits = t_bits.saturating_sub(needed_bits);
+    let t_neg = t.is_negative();
+    if t_neg {
+        t = -t;
+    }
+    if drop_bits > 0 {
+        t >>= drop_bits as u32;
+    }
+
+    let t_mul = Instant::now();
+    scaled_sqrt *= &q;
+    let mul_sec = t_mul.elapsed().as_secs_f64();
+    drop(q);
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [gmp mem] after numerator mul: {:.1} MB (peak {:.1} MB) at {:.3}s (drop_bits={})",
+            get_current_rss_mb(),
+            crate::search::get_peak_rss_mb(),
+            mul_sec,
+            drop_bits
+        );
+    }
+
+    if q_pow2 >= drop_bits {
+        let net_shl = q_pow2 - drop_bits;
+        if net_shl > 0 {
+            scaled_sqrt <<= net_shl as u32;
+        }
+    } else {
+        scaled_sqrt >>= (drop_bits - q_pow2) as u32;
+    }
+
+    let t_div_only = Instant::now();
+    scaled_sqrt /= &t;
+    drop(t);
+    if t_neg {
+        scaled_sqrt = -scaled_sqrt;
+    }
+    let pi_int = scaled_sqrt;
+    let div_only_sec = t_div_only.elapsed().as_secs_f64();
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [gmp mem] division alone: {:.3}s (rss {:.1} MB, peak {:.1} MB)",
+            div_only_sec,
+            get_current_rss_mb(),
+            crate::search::get_peak_rss_mb()
+        );
+    }
+    debug_assert!(!pi_int.is_negative());
+    (pi_int, t_div.elapsed().as_secs_f64())
+}
+
+/// Fast mathematically verified top-50 decimal digit extraction directly from a
+/// `rug::Integer`, with zero full-size Malachite copy.
+pub fn gmp_decimal_summary(n: rug::Integer, expected_len: usize) -> (usize, String, Option<String>) {
+    use rug::integer::Order;
+    if expected_len > 60 {
+        let e = (expected_len - 50) as u64;
+        let n_bits = n.significant_bits() as u64;
+        if n_bits > e {
+            let (lo5, sh_lo, hi5, sh_hi) = radix::pow5_bounds(e, 256);
+            let lo5_r = rug::Integer::from_digits(lo5.as_limbs_asc(), Order::Lsf);
+            let hi5_r = rug::Integer::from_digits(hi5.as_limbs_asc(), Order::Lsf);
+            let q_for = |m: &rug::Integer, sh: i64| -> Option<rug::Integer> {
+                let total_sh = e as i64 + sh;
+                if total_sh < 0 || n_bits <= total_sh as u64 {
+                    return None;
+                }
+                let mut shifted = rug::Integer::from(&n >> (total_sh as u32));
+                shifted /= m;
+                Some(shifted)
+            };
+            if let (Some(q_hi), Some(q_lo)) = (q_for(&lo5_r, sh_lo), q_for(&hi5_r, sh_hi)) {
+                if q_hi == q_lo {
+                    let prefix = q_lo.to_string();
+                    if prefix.len() == 50 {
+                        let rem = rug::Integer::from(&n % 10_000_000_000u64);
+                        let suffix = rem.to_string();
+                        return (expected_len, prefix, Some(format!("{suffix:0>10}")));
+                    }
+                }
+            }
+        }
+    }
+    let nat = Natural::from_owned_limbs_asc(n.to_digits::<u64>(Order::Lsf));
+    drop(n);
+    radix::decimal_summary(nat, expected_len)
 }
 
 /// Verifies whether the computed decimal string matches the trusted reference digits of Pi.

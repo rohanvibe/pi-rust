@@ -120,45 +120,14 @@ fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
     let terms = ((digits as f64) / 14.181647462725477).ceil() as u64 + 1;
 
     let t0 = Instant::now();
-    // The sqrt only depends on the precision, so normally compute it on
-    // the otherwise idle core while the binary split tree is built. At
-    // >=1B digits the overlap itself becomes the problem: the sqrt
-    // thread's workspace (plus its 400+ MB result, retained in the join
-    // handle) stays resident through the split peak. There the sqrt is
-    // a few percent of total runtime, so run it sequentially afterwards
-    // and keep the split peak to the tree alone.
     let precision = digits + 10;
     let sequential_sqrt = digits >= 1_000_000_000;
-    let sqrt_handle = if sequential_sqrt {
-        None
-    } else {
-        Some(std::thread::spawn(move || {
-            sqrt_chudnovsky(precision)
-        }))
-    };
+    let use_gmp_gcd = env::var_os("PI_NO_GCD").is_none()
+        && env::var("PI_ENGINE").as_deref() != Ok("mal")
+        && terms >= 4_096
+        && terms < binary_split::spill_min_terms()
+        && precision <= (u32::MAX as usize) / 2;
 
-    // 1. Binary split
-    let (tree, q_pow2) = binary_split_range_no_p_pow2(0, terms);
-    if crate::search::mem_trace() {
-        eprintln!(
-            "    [mem] after split: {:.1} MB (peak {:.1} MB)",
-            get_current_rss_mb(),
-            get_peak_rss_mb()
-        );
-    }
-    crate::search::trim_allocator();
-
-    // 2, 3, 4: Sqrt, Division, Radix Conversion
-    let sqrt_val = match sqrt_handle {
-        Some(handle) => handle.join().expect("sqrt worker thread panicked"),
-        None => sqrt_chudnovsky(precision),
-    };
-
-    // Output sink: explicit PI_OUTPUT streams to that file. At >=1B
-    // digits with no PI_OUTPUT, materialising the full digit string
-    // (1 GB at 1B digits, plus converter workspace) is an avoidable
-    // second peak after division, so stream to a default file instead
-    // (falling back to the in-memory string if it is not writable).
     let stream_path = env::var("PI_OUTPUT").ok().or_else(|| {
         default_stream_path(digits).inspect(|p| {
             eprintln!(
@@ -172,25 +141,120 @@ fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
             "    [output] WARNING: no writable stream file; the full digit string will be held in RAM."
         );
     }
-    let (digit_count, prefix) = if let Some(ref path) = stream_path {
-        // Stream digits straight to file instead of materialising the full
-        // string in memory (essential for very large outputs).
-        let (written, prefix, _timings) =
-            compute_pi_with_sqrt_owned_stream_pow2(tree, q_pow2, sqrt_val, 0.0, Path::new(path), 64, digits + 1)
-                .expect("failed to stream pi digits to file");
-        (written, prefix)
-    } else {
-        let (value, _timings) = compute_pi_natural_pow2(tree, q_pow2, sqrt_val, 0.0);
+
+    let (digit_count, prefix) = if use_gmp_gcd {
+        // Spawn sqrt on a spare core while binary splitting runs. With
+        // `sqrt_mut()` + GMP-GCD, early sqrt runs during the low-RSS first
+        // half of subtrees and releases its workspace before merges/division.
+        let mut sqrt_handle: Option<std::thread::JoinHandle<rug::Integer>> = None;
+        let defer_sqrt = env::var_os("PI_DEFER_SQRT").is_some();
+        if !defer_sqrt {
+            sqrt_handle = Some(std::thread::spawn(move || sqrt::sqrt_chudnovsky_gmp_raw(precision)));
+        }
+        let (tree, q_pow2) = binary_split_gcd::binary_split_range_no_p_pow2_gmp_with_hook(
+            0,
+            terms,
+            || {
+                if defer_sqrt {
+                    sqrt_handle =
+                        Some(std::thread::spawn(move || sqrt::sqrt_chudnovsky_gmp_raw(precision)));
+                }
+            },
+        );
+        if crate::search::mem_trace() {
+            eprintln!(
+                "    [gmp mem] after split: {:.1} MB (peak {:.1} MB)",
+                get_current_rss_mb(),
+                get_peak_rss_mb()
+            );
+        }
         crate::search::trim_allocator();
-        // An explicit backend selection still exercises the full converter.
-        if env::var_os("PI_RADIX").is_some() {
-            let raw = radix::to_decimal_string_owned(value);
+        let sqrt_val = sqrt_handle
+            .expect("sqrt handle missing")
+            .join()
+            .expect("sqrt worker thread panicked");
+        let (pi_rug, _div_sec) = pi::compute_pi_gmp_pow2(tree, q_pow2, sqrt_val);
+        crate::search::trim_allocator();
+
+        if let Some(ref path) = stream_path {
+            use rug::integer::Order;
+            let nat = malachite::Natural::from_owned_limbs_asc(pi_rug.to_digits::<u64>(Order::Lsf));
+            drop(pi_rug);
+            let p = Path::new(path);
+            if let Some(parent) = p.parent().filter(|pp| !pp.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).expect("failed to create output dir");
+            }
+            let file = std::fs::File::create(p).expect("failed to create output file");
+            let mut sink = radix::CountingSink::new(file, 64);
+            let written = radix::write_decimal_to(nat, &mut sink).expect("failed to stream pi digits");
+            let prefix = String::from_utf8_lossy(sink.prefix()).to_string();
+            drop(sink);
+            let f = std::fs::File::options().write(true).open(p).expect("failed to open output");
+            f.set_len((digits + 1) as u64).expect("failed to truncate output");
+            (written.min(digits + 1), prefix)
+        } else if env::var_os("PI_RADIX").is_some() {
+            use rug::integer::Order;
+            let nat = malachite::Natural::from_owned_limbs_asc(pi_rug.to_digits::<u64>(Order::Lsf));
+            drop(pi_rug);
+            let raw = radix::to_decimal_string_owned(nat);
             (raw.len(), raw[..raw.len().min(50)].to_owned())
         } else {
-            // Only the leading digits are extracted (needed for the
-            // reference check); the full expansion is never materialised.
-            let (count, prefix, _last) = radix::decimal_summary(value, precision + 1);
+            let (count, prefix, _last) = pi::gmp_decimal_summary(pi_rug, precision + 1);
             (count, prefix)
+        }
+    } else {
+        // The sqrt only depends on the precision, so normally compute it on
+        // the otherwise idle core while the binary split tree is built. At
+        // >=1B digits the overlap itself becomes the problem: the sqrt
+        // thread's workspace (plus its 400+ MB result, retained in the join
+        // handle) stays resident through the split peak. There the sqrt is
+        // a few percent of total runtime, so run it sequentially afterwards
+        // and keep the split peak to the tree alone.
+        let sqrt_handle = if sequential_sqrt {
+            None
+        } else {
+            Some(std::thread::spawn(move || {
+                sqrt_chudnovsky(precision)
+            }))
+        };
+
+        // 1. Binary split
+        let (tree, q_pow2) = binary_split_range_no_p_pow2(0, terms);
+        if crate::search::mem_trace() {
+            eprintln!(
+                "    [mem] after split: {:.1} MB (peak {:.1} MB)",
+                get_current_rss_mb(),
+                get_peak_rss_mb()
+            );
+        }
+        crate::search::trim_allocator();
+
+        // 2, 3, 4: Sqrt, Division, Radix Conversion
+        let sqrt_val = match sqrt_handle {
+            Some(handle) => handle.join().expect("sqrt worker thread panicked"),
+            None => sqrt_chudnovsky(precision),
+        };
+
+        if let Some(ref path) = stream_path {
+            // Stream digits straight to file instead of materialising the full
+            // string in memory (essential for very large outputs).
+            let (written, prefix, _timings) =
+                compute_pi_with_sqrt_owned_stream_pow2(tree, q_pow2, sqrt_val, 0.0, Path::new(path), 64, digits + 1)
+                    .expect("failed to stream pi digits to file");
+            (written, prefix)
+        } else {
+            let (value, _timings) = compute_pi_natural_pow2(tree, q_pow2, sqrt_val, 0.0);
+            crate::search::trim_allocator();
+            // An explicit backend selection still exercises the full converter.
+            if env::var_os("PI_RADIX").is_some() {
+                let raw = radix::to_decimal_string_owned(value);
+                (raw.len(), raw[..raw.len().min(50)].to_owned())
+            } else {
+                // Only the leading digits are extracted (needed for the
+                // reference check); the full expansion is never materialised.
+                let (count, prefix, _last) = radix::decimal_summary(value, precision + 1);
+                (count, prefix)
+            }
         }
     };
 

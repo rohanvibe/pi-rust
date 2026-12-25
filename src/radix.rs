@@ -205,11 +205,107 @@ pub fn to_decimal_string_owned(n: Natural) -> String {
     }
 }
 
+/// Computes `(lo, hi)` such that `lo * 2^shift <= 5^exp <= hi * 2^shift` with
+/// `prec` bits of precision (~256 bits). Only O(log exp) tiny multiplications,
+/// zero large-integer allocation.
+pub(crate) fn pow5_bounds(exp: u64, prec: u64) -> (Natural, i64, Natural, i64) {
+    // Returns (lo_mant, shift, hi_mant, shift) with lo <= 5^exp / 2^shift <= hi.
+    let one = Natural::from(1u32);
+    let mut lo = Natural::from(1u32);
+    let mut hi = Natural::from(1u32);
+    let mut sh_lo: i64 = 0;
+    let mut sh_hi: i64 = 0;
+
+    let mut base_lo = Natural::from(5u32);
+    let mut base_hi = Natural::from(5u32);
+    let mut bsh_lo: i64 = 0;
+    let mut bsh_hi: i64 = 0;
+
+    let mut e = exp;
+    let trim_down = |mut x: Natural, sh: &mut i64| -> Natural {
+        let b = x.significant_bits();
+        if b > prec {
+            let d = b - prec;
+            x >>= d;
+            *sh += d as i64;
+        }
+        x
+    };
+    let trim_up = |mut x: Natural, sh: &mut i64| -> Natural {
+        let b = x.significant_bits();
+        if b > prec {
+            let d = b - prec;
+            let mask = (&one << d) - &one;
+            let rem = (&x & mask) != Natural::ZERO;
+            x >>= d;
+            if rem {
+                x += &one;
+            }
+            *sh += d as i64;
+        }
+        x
+    };
+
+    while e > 0 {
+        if (e & 1) != 0 {
+            lo = trim_down(lo * &base_lo, &mut sh_lo);
+            sh_lo += bsh_lo;
+            hi = trim_up(hi * &base_hi, &mut sh_hi);
+            sh_hi += bsh_hi;
+        }
+        e >>= 1;
+        if e > 0 {
+            base_lo = trim_down(&base_lo * &base_lo, &mut bsh_lo);
+            bsh_lo *= 2;
+            base_hi = trim_up(&base_hi * &base_hi, &mut bsh_hi);
+            bsh_hi *= 2;
+        }
+    }
+    (lo, sh_lo, hi, sh_hi)
+}
+
+/// Fast mathematically verified extraction of the top 50 decimal digits of `n`
+/// when `n` has `expected_len` digits. Uses 256-bit interval arithmetic on
+/// `10^(expected_len - 50) = 5^e * 2^e`; falls back to `None` if bounds ever
+/// disagree.
+fn fast_top_50(n: &Natural, expected_len: usize) -> Option<String> {
+    let e = (expected_len - 50) as u64;
+    let n_bits = n.significant_bits();
+    if n_bits <= e {
+        return None;
+    }
+    let prec = 256u64;
+    let (lo5, sh_lo, hi5, sh_hi) = pow5_bounds(e, prec);
+    // Compute floor(n / (5^e * 2^e)) = floor(n / (m * 2^(e + sh)))
+    let q_for = |m: &Natural, sh: i64| -> Option<Natural> {
+        let total_sh = e as i64 + sh;
+        if total_sh < 0 {
+            return None;
+        }
+        let u_sh = total_sh as u64;
+        if n_bits <= u_sh {
+            return None;
+        }
+        Some((n >> u_sh) / m)
+    };
+    let q_hi = q_for(&lo5, sh_lo)?; // upper bound on quotient
+    let q_lo = q_for(&hi5, sh_hi)?; // lower bound on quotient
+    if q_hi != q_lo {
+        return None;
+    }
+    let s = q_lo.to_string();
+    (s.len() == 50).then_some(s)
+}
+
 /// Format the parts shown by the compute command without converting every
 /// digit to text. The expected length is checked before using it. Other callers
 /// that need all digits continue to use the full converters.
 pub fn decimal_summary(n: Natural, expected_len: usize) -> (usize, String, Option<String>) {
     if expected_len > 60 {
+        if let Some(prefix) = fast_top_50(&n, expected_len) {
+            let suffix = (&n % Natural::from(10_000_000_000u64)).to_string();
+            return (expected_len, prefix, Some(format!("{suffix:0>10}")));
+        }
         let exponent = (expected_len - 50) as u64;
         // floor(n / 10^exponent) = floor((n >> exponent) / 5^exponent).
         let high = (&n >> exponent) / Natural::from(5u32).pow(exponent);

@@ -159,8 +159,18 @@ pub fn configure_allocator() {
         }
         const M_MMAP_THRESHOLD: i32 = -3;
         const M_ARENA_MAX: i32 = -8;
-        let _ = mallopt(M_ARENA_MAX, 3);
-        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let arenas = std::env::var("PI_ARENA_MAX")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(3);
+        let mmap_kb = std::env::var("PI_MMAP_THRESHOLD_KB")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|&v| v >= 0)
+            .unwrap_or(128);
+        let _ = mallopt(M_ARENA_MAX, arenas);
+        let _ = mallopt(M_MMAP_THRESHOLD, mmap_kb * 1024);
     }
 }
 
