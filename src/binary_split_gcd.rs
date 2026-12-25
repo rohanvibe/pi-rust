@@ -25,14 +25,42 @@ type Factors = Vec<(u32, u32)>;
 
 /// Odd-only smallest-prime-factor sieve over `[3, limit]`.
 struct Sieve {
-    /// `smallest[n >> 1]` stores the smallest prime factor of odd `n >= 3`.
-    smallest: Vec<u32>,
+    smallest: SmallestFactors,
     factor_bound: u32,
+}
+
+enum SmallestFactors {
+    /// Zero denotes a prime or a number with no tracked factor. A composite's
+    /// smallest factor is at most sqrt(limit), so 16 bits suffice here.
+    Compact(Vec<u16>),
+    Wide(Vec<u32>),
 }
 
 impl Sieve {
     fn new(limit: usize, factor_bound: u32) -> Self {
         let half = if limit < 3 { 0 } else { (limit - 1) / 2 };
+        if (limit as u64) <= u64::from(u16::MAX).pow(2) {
+            let mut smallest = vec![0u16; half + 1];
+            let mut primes = Vec::<u16>::new();
+            for i in 1..=half {
+                let n = 2 * i + 1;
+                let spf = smallest[i] as usize;
+                if spf == 0 && n <= limit / n && n <= factor_bound as usize {
+                    primes.push(n as u16);
+                }
+                for &prime in &primes {
+                    let p = prime as usize;
+                    if (spf != 0 && p > spf) || p > limit / n {
+                        break;
+                    }
+                    smallest[(n * p) >> 1] = prime;
+                }
+            }
+            return Self {
+                smallest: SmallestFactors::Compact(smallest),
+                factor_bound,
+            };
+        }
         let mut smallest = vec![0u32; half + 1];
         let mut primes = Vec::new();
         for i in 1..=half {
@@ -53,7 +81,7 @@ impl Sieve {
             }
         }
         Self {
-            smallest,
+            smallest: SmallestFactors::Wide(smallest),
             factor_bound,
         }
     }
@@ -61,12 +89,18 @@ impl Sieve {
     #[inline]
     fn append_odd_factors(&self, mut n: u64, out: &mut Vec<u32>) {
         while n > 1 {
-            let p = self.smallest[(n >> 1) as usize];
-            if p > self.factor_bound {
+            let p = match &self.smallest {
+                SmallestFactors::Compact(table) => {
+                    let factor = table[(n >> 1) as usize];
+                    if factor == 0 { n } else { u64::from(factor) }
+                }
+                SmallestFactors::Wide(table) => u64::from(table[(n >> 1) as usize]),
+            };
+            if p > u64::from(self.factor_bound) {
                 break;
             }
-            out.push(p);
-            n /= p as u64;
+            out.push(p as u32);
+            n /= p;
         }
     }
 
@@ -276,6 +310,11 @@ fn common_product(common: Factors) -> Natural {
     balanced_product(factors)
 }
 
+fn gcd_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PI_GCD_TRACE").is_some())
+}
+
 fn combine(
     left: FactoredNode,
     right: FactoredNode,
@@ -297,6 +336,7 @@ fn combine(
     } = right;
 
     let (p_factors, q_factors, common) = intersect_and_subtract(left_p_factors, right_q_factors);
+
     let mut left_p = left_value.p;
     let mut right_q = right_value.q;
     if !common.is_empty() {
@@ -327,7 +367,6 @@ fn combine(
         drop(q_factors);
         Vec::new()
     };
-
     let left_q = left_value.q;
     let left_t = left_value.t;
     let right_p = right_value.p;
@@ -461,13 +500,26 @@ fn merge_subtrees(
         || merge_subtrees(right_nodes, need_p_root, false),
     );
     let total_terms = left_terms + right_terms;
-    combine(
+    if total_terms > 400_000 {
+        crate::search::trim_allocator();
+    }
+    let t_combine = std::time::Instant::now();
+    let out = combine(
         left,
         right,
         need_p_root,
         !is_root,
         total_terms > PARALLEL_COMBINE_TERMS,
-    )
+    );
+    if gcd_trace() && total_terms > 500_000 {
+        eprintln!(
+            "[gcd merge] terms={} combine={:.2}s total={:.2}s",
+            total_terms,
+            t_combine.elapsed().as_secs_f64(),
+            std::time::Instant::now().duration_since(t_combine).as_secs_f64()
+        );
+    }
+    out
 }
 
 /// Builds a Chudnovsky tree while cancelling cross factors using prime lists
@@ -483,7 +535,16 @@ pub fn binary_split_range_no_p_pow2(a: u64, b: u64) -> (SplitNode, u64) {
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&bound| bound >= 2)
         .unwrap_or(max_useful_prime);
+    let t_sieve = std::time::Instant::now();
     let sieve = Sieve::new(max_value, factor_bound);
+    if gcd_trace() {
+        eprintln!(
+            "[gcd] sieve={:.2}s max={} bound={}",
+            t_sieve.elapsed().as_secs_f64(),
+            max_value,
+            factor_bound
+        );
+    }
 
     let len = b.saturating_sub(a);
     if len <= 32_768 {
@@ -502,14 +563,62 @@ pub fn binary_split_range_no_p_pow2(a: u64, b: u64) -> (SplitNode, u64) {
             ranges.push((start, end, i + 1 < num_chunks));
         }
     }
+    let t_sub = std::time::Instant::now();
     let subtrees: Vec<(FactoredNode, bool, u64)> = ranges
         .into_par_iter()
         .map(|(start, end, need_p)| (split(start, end, need_p, &sieve), need_p, end - start))
         .collect();
+    if gcd_trace() {
+        eprintln!(
+            "[gcd] subtrees={:.2}s rss={:.1}MB peak={:.1}MB",
+            t_sub.elapsed().as_secs_f64(),
+            crate::search::get_current_rss_mb(),
+            crate::search::get_peak_rss_mb()
+        );
+    }
     drop(sieve);
     crate::search::trim_allocator();
 
+    let t_merge = std::time::Instant::now();
     let res = merge_subtrees(subtrees, false, true);
+    if gcd_trace() {
+        eprintln!(
+            "[gcd] merge={:.2}s rss={:.1}MB peak={:.1}MB",
+            t_merge.elapsed().as_secs_f64(),
+            crate::search::get_current_rss_mb(),
+            crate::search::get_peak_rss_mb()
+        );
+    }
     crate::search::trim_allocator();
     (res.value, res.q_pow2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_sieve_matches_trial_division() {
+        for bound in [2, 3, 5, 29, 100, 10_000] {
+            let sieve = Sieve::new(10_000, bound);
+            for n in (1u64..=10_000).step_by(2) {
+                let mut expected = Vec::new();
+                let mut remaining = n;
+                let mut p = 3u64;
+                while p <= remaining / p && p <= u64::from(bound) {
+                    while remaining % p == 0 {
+                        expected.push(p as u32);
+                        remaining /= p;
+                    }
+                    p += 2;
+                }
+                if remaining > 1 && remaining <= u64::from(bound) {
+                    expected.push(remaining as u32);
+                }
+                let mut actual = Vec::new();
+                sieve.append_odd_factors(n, &mut actual);
+                assert_eq!(actual, expected, "n={n}, bound={bound}");
+            }
+        }
+    }
 }

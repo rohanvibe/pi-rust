@@ -162,6 +162,7 @@ pub fn to_decimal_string(n: &Natural) -> String {
         Ok("pdc2") => to_decimal_string_pdc2(n),
         Ok("dc") => to_decimal_string_dc(n),
         Ok("limbs") => to_decimal_string_limbs(n),
+        Ok("gmp") => to_decimal_string_gmp(n),
         // Default policy by size: runs below 1B digits use the unrestricted
         // parallel converter (trades workspace RAM for speed, measured
         // ~11-20% faster conversion); at 1B+ digits use the sequential
@@ -182,6 +183,7 @@ pub fn to_decimal_string_owned(n: Natural) -> String {
     match std::env::var("PI_RADIX").as_deref() {
         Ok("pdc") => to_decimal_string_pdc_owned(n),
         Ok("pdc2") => to_decimal_string_pdc2_owned(n),
+        Ok("gmp") => to_decimal_string_gmp(&n),
         Ok("dc") => {
             let s = to_decimal_string_dc(&n);
             drop(n);
@@ -201,6 +203,26 @@ pub fn to_decimal_string_owned(n: Natural) -> String {
             s
         }
     }
+}
+
+/// Format the parts shown by the compute command without converting every
+/// digit to text. The expected length is checked before using it. Other callers
+/// that need all digits continue to use the full converters.
+pub fn decimal_summary(n: Natural, expected_len: usize) -> (usize, String, Option<String>) {
+    if expected_len > 60 {
+        let exponent = (expected_len - 50) as u64;
+        // floor(n / 10^exponent) = floor((n >> exponent) / 5^exponent).
+        let high = (&n >> exponent) / Natural::from(5u32).pow(exponent);
+        let prefix = high.to_string();
+        if prefix.len() == 50 {
+            let suffix = (&n % Natural::from(10_000_000_000u64)).to_string();
+            return (expected_len, prefix, Some(format!("{suffix:0>10}")));
+        }
+    }
+    let raw = to_decimal_string_owned(n);
+    let last = (raw.len() > 60).then(|| raw[raw.len() - 10..].to_owned());
+    let prefix = raw[..raw.len().min(50)].to_owned();
+    (raw.len(), prefix, last)
 }
 
 /// Computes `(q, r) = n.div_mod(10^m)` using `10^m = 5^m * 2^m`.
@@ -387,6 +409,14 @@ pub fn to_decimal_string_fast_owned(n: Natural) -> String {
 /// Malachite's built-in decimal converter.
 pub fn to_decimal_string_std(n: &Natural) -> String {
     n.to_string()
+}
+
+/// Converts via Rug/GMP's `mpz_get_str`: a subquadratic divide-and-conquer
+/// base conversion with a much smaller workspace than Malachite's
+/// `Display` path. Produces identical output (asserted in tests).
+pub fn to_decimal_string_gmp(n: &Natural) -> String {
+    use rug::{integer::Order, Integer as RugInteger};
+    RugInteger::from_digits(&n.to_limbs_asc(), Order::Lsf).to_string()
 }
 
 /// Converts via malachite's optimized base-10^19 limb extraction, then
@@ -684,6 +714,27 @@ mod tests {
         assert_eq!(to_decimal_string_pdc(&n), expected, "pdc mismatch");
         assert_eq!(to_decimal_string_pdc2(&n), expected, "pdc2 mismatch");
         assert_eq!(to_decimal_string_pdc2_fast(&n), expected, "pdc2_fast mismatch");
+        assert_eq!(to_decimal_string_gmp(&n), expected, "gmp mismatch");
+    }
+
+    #[test]
+    fn summary_matches_full_decimal_conversion() {
+        for digits in [1u64, 49, 50, 59, 60, 61, 100, 1000, 5000] {
+            for n in [
+                Natural::from(10u32).pow(digits),
+                Natural::from(10u32).pow(digits) - Natural::from(1u32),
+                Natural::from(10u32).pow(digits) + Natural::from(123u32),
+            ] {
+                let raw = n.to_string();
+                let expected_last = (raw.len() > 60).then(|| raw[raw.len() - 10..].to_owned());
+                for expected_len in [raw.len(), raw.len() + 5] {
+                    let (len, prefix, last) = decimal_summary(n.clone(), expected_len);
+                    assert_eq!(len, raw.len());
+                    assert_eq!(prefix, raw[..raw.len().min(50)]);
+                    assert_eq!(last, expected_last);
+                }
+            }
+        }
     }
 
     #[test]

@@ -1018,21 +1018,28 @@ pub(crate) fn div_exact_nat_assign(a: &mut Natural, d: &Natural) {
 /// digits the division stage's Malachite workspaces are the peak RAM
 /// driver, and GMP's are smaller. Below that threshold this is plain
 /// Malachite integer division.
-pub(crate) fn div_dispatch(num: &Natural, den: &Integer) -> Integer {
-    let (ba, bb) = (num.significant_bits(), den.significant_bits());
-    if !use_gmp(ba, bb) {
+///
+/// The numerator is consumed: Malachite's by-value division divides in
+/// place (the dividend's limb buffer is reused for the remainder), while
+/// the by-reference path copies the dividend first — a full-size buffer
+/// saved at the peak-RAM moment.
+pub(crate) fn div_dispatch(num: Natural, den: &Integer) -> Integer {
+    let negative = den.sign() == std::cmp::Ordering::Less;
+    let den_mag = den.unsigned_abs_ref();
+    if !use_gmp(num.significant_bits(), den.significant_bits()) {
         // Divide by the denominator's magnitude (no numerator clone) and
         // re-apply the sign. The numerator is nonnegative, so the result
         // is negative exactly when the denominator is.
-        let mag = num / den.unsigned_abs_ref();
-        return apply_sign(mag, den.sign() == std::cmp::Ordering::Less);
+        let mut mag = num;
+        mag /= den_mag;
+        return apply_sign(mag, negative);
     }
     use rug::{integer::Order, Complete, Integer as RugInteger};
-    let gn = RugInteger::from_digits(&num.to_limbs_asc(), Order::Lsf);
-    let gd = RugInteger::from_digits(&den.unsigned_abs_ref().to_limbs_asc(), Order::Lsf);
+    let gn = RugInteger::from_digits(&num.into_limbs_asc(), Order::Lsf);
+    let gd = RugInteger::from_digits(&den_mag.to_limbs_asc(), Order::Lsf);
     let q = (&gn / &gd).complete();
     let mag = Natural::from_owned_limbs_asc(q.to_digits::<u64>(Order::Lsf));
-    apply_sign(mag, den.sign() == std::cmp::Ordering::Less)
+    apply_sign(mag, negative)
 }
 
 

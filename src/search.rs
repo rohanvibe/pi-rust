@@ -115,6 +115,13 @@ pub fn format_surrounding(raw: &str, pos: usize, target: &str) -> String {
     format!("...{}[{}]{}...", prefix, matched, suffix)
 }
 
+/// Whether verbose memory/profile tracing was requested via `PI_MEM_TRACE`.
+/// All `[mem]`/`[profile]` diagnostic lines are hidden unless this is set.
+pub fn mem_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PI_MEM_TRACE").is_some())
+}
+
 /// Reads the high-water mark resident memory from /proc/self/status (Linux).
 pub fn get_peak_rss_mb() -> f64 {
     if let Ok(content) = fs::read_to_string("/proc/self/status") {
@@ -133,6 +140,30 @@ pub fn get_peak_rss_mb() -> f64 {
 }
 
 
+/// Configures the glibc allocator for this workload's large, short-lived
+/// buffers. Call once at startup, before creating the rayon thread pool or
+/// performing any significant allocations:
+///
+/// - Cap arenas at 3 so parallel split multiplies do not retain hundreds of
+///   MB of freed chunks in per-thread arenas (which `malloc_trim` cannot
+///   release).
+/// - Serve allocations >= 128 KiB directly via mmap so they are returned to
+///   the OS as soon as they are freed, keeping the RSS high-water mark tied
+///   to live data rather than allocator cache. This costs a little page-fault
+///   time at large sizes, in exchange for a ~30-40% lower peak.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        let _ = mallopt(M_ARENA_MAX, 3);
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
 /// Returns freed pages at the top of the main malloc arena to the OS
 /// (Linux/glibc). After a stage that freed multi-hundred-MB blocks, this
 /// drops the *current* RSS so those pages are not counted against the
@@ -147,6 +178,41 @@ pub fn trim_allocator() {
             fn malloc_trim(pad: usize) -> i32;
         }
         let _ = malloc_trim(0);
+        if mem_trace() {
+            print_malloc_info("after trim");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn print_malloc_info(label: &str) {
+    #[repr(C)]
+    struct Mallinfo2 {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+    unsafe {
+        extern "C" {
+            fn mallinfo2() -> Mallinfo2;
+        }
+        let m = mallinfo2();
+        eprintln!(
+            "    [malloc {label}] rss={:.1} MB arena={:.1} uord={:.1} ford={:.1} hblkhd={:.1} keep={:.1}",
+            get_current_rss_mb(),
+            m.arena as f64 / 1048576.0,
+            m.uordblks as f64 / 1048576.0,
+            m.fordblks as f64 / 1048576.0,
+            m.hblkhd as f64 / 1048576.0,
+            m.keepcost as f64 / 1048576.0
+        );
     }
 }
 

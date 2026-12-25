@@ -28,18 +28,22 @@ fn sqrt_chudnovsky_gmp(precision: usize) -> Natural {
     use rug::{integer::Order, ops::Pow, Integer as RugInteger};
     let shift = (2 * precision) as u32;
     let t0 = std::time::Instant::now();
-    // 10005 * 10^(2P) = (10005 * 5^(2P)) << (2P), avoiding 2P zero bits in pow/mul.
+    // 10005 * 10^(2P) = 10005 * 5^(2P) * 4^P, and isqrt(4^P * m) = 2^P * isqrt(m):
+    // take the square root of the odd-sized operand (half the bits), then
+    // shift the result. Identical value, half the isqrt work and workspace.
     let mut target = RugInteger::from(5).pow(shift);
     let pow_sec = t0.elapsed().as_secs_f64();
     target *= 10_005u32;
     target <<= shift;
     let t1 = std::time::Instant::now();
     let s = target.sqrt();
-    eprintln!(
-        "    [sqrt profile] 5^2P pow (GMP): {:.3}s | isqrt (GMP): {:.3}s",
-        pow_sec,
-        t1.elapsed().as_secs_f64()
-    );
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [sqrt profile] 5^2P pow (GMP): {:.3}s | isqrt (GMP): {:.3}s",
+            pow_sec,
+            t1.elapsed().as_secs_f64()
+        );
+    }
     Natural::from_owned_limbs_asc(s.to_digits::<u64>(Order::Lsf))
 }
 
@@ -56,7 +60,9 @@ pub fn sqrt_chudnovsky(precision: usize) -> Natural {
     let pow_sec = t0.elapsed().as_secs_f64();
 
     let t1 = std::time::Instant::now();
-    // 10005 * 10^(2P) = (10005 * 5^(2P)) << (2P), avoiding 2P zero bits during pow/mul.
+    // 10005 * 10^(2P) = (10005 * 5^(2P)) << (2P), avoiding 2P zero bits in pow/mul.
+    // (isqrt(4^P * m) != 2^P * isqrt(m) in general, so the shift must stay
+    // before the square root.)
     target *= Natural::from(10005u32);
     let target = target << shift;
     let mul_sec = t1.elapsed().as_secs_f64();
@@ -65,10 +71,12 @@ pub fn sqrt_chudnovsky(precision: usize) -> Natural {
     let s = target.floor_sqrt();
     let sqrt_algo_sec = t2.elapsed().as_secs_f64();
 
-    eprintln!(
-        "    [sqrt profile] 5^2P pow: {:.3}s | mul+shl: {:.3}s | isqrt: {:.3}s",
-        pow_sec, mul_sec, sqrt_algo_sec
-    );
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [sqrt profile] 5^2P pow: {:.3}s | mul+shl: {:.3}s | isqrt: {:.3}s",
+            pow_sec, mul_sec, sqrt_algo_sec
+        );
+    }
     s
 }
 

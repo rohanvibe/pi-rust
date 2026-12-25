@@ -54,15 +54,17 @@ pub fn compute_pi_with_sqrt(
 
     let t_divide_start = Instant::now();
     // Integer division truncates toward zero, matching the fixed-point
-    // Chudnovsky evaluation.
-    let pi_int = crate::arithmetic::div_dispatch(&numerator, &tree.t);
-    drop(numerator);
+    // Chudnovsky evaluation. The numerator is consumed so the division
+    // runs in place on its limb buffer.
+    let pi_int = crate::arithmetic::div_dispatch(numerator, &tree.t);
     let divide_sec = t_divide_start.elapsed().as_secs_f64();
     let div_sec = t_div.elapsed().as_secs_f64();
-    eprintln!(
-        "    [div profile] numerator (sqrt * Q): {:.3}s | divide (num / T): {:.3}s",
-        num_sec, divide_sec
-    );
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [div profile] numerator (sqrt * Q): {:.3}s | divide (num / T): {:.3}s",
+            num_sec, divide_sec
+        );
+    }
 
     let pi_nat = Natural::try_from(pi_int)
         .expect("Chudnovsky evaluation produced a negative Pi value (unexpected T sign)");
@@ -71,7 +73,9 @@ pub fn compute_pi_with_sqrt(
     let t_conv = Instant::now();
     let raw = radix::to_decimal_string_owned(pi_nat);
     let convert_sec = t_conv.elapsed().as_secs_f64();
-    eprintln!("    [mem] after convert: {:.1} MB", get_current_rss_mb());
+    if crate::search::mem_trace() {
+        eprintln!("    [mem] after convert: {:.1} MB", get_current_rss_mb());
+    }
 
     (
         raw,
@@ -114,33 +118,73 @@ pub fn compute_pi_natural_pow2(
     let num_sec = t_num_start.elapsed().as_secs_f64();
 
     let t_divide_start = Instant::now();
+    if crate::search::mem_trace() {
+        use malachite::base::num::logic::traits::SignificantBits;
+        eprintln!(
+            "    [sizes] rss={:.1} MB peak={:.1} MB scaled_sqrt={} Mbit q={} Mbit t={} Mbit q_pow2={}",
+            get_current_rss_mb(),
+            crate::search::get_peak_rss_mb(),
+            scaled_sqrt.significant_bits() / 1_000_000,
+            q.significant_bits() / 1_000_000,
+            t.significant_bits() / 1_000_000,
+            q_pow2
+        );
+    }
     let pi_int = if crate::arithmetic::mul_wants_gmp(&scaled_sqrt, &q) {
         // Huge sizes: consume the operands into Rug/GMP one at a time
         // (see `mul_div_gmp_owned`).
         let q_full = if q_pow2 > 0 { q << q_pow2 } else { q };
         let pi_int = crate::arithmetic::mul_div_gmp_owned(scaled_sqrt, q_full, t);
-        eprintln!("    [mem] after numerator+divide (GMP): {:.1} MB", get_current_rss_mb());
+        if crate::search::mem_trace() {
+            eprintln!("    [mem] after numerator+divide (GMP): {:.1} MB", get_current_rss_mb());
+        }
         pi_int
     } else {
         // Multiply without trailing zero bits from `q_pow2`, then shift left.
         let mut numerator = crate::arithmetic::mul_nat(&scaled_sqrt, &q);
+        let mul_sec = t_divide_start.elapsed().as_secs_f64();
+        if crate::search::mem_trace() {
+            eprintln!(
+                "    [mem] after numerator mul: {:.1} MB (peak so far {:.1} MB) at {:.3}s",
+                get_current_rss_mb(),
+                crate::search::get_peak_rss_mb(),
+                mul_sec
+            );
+        }
         drop(scaled_sqrt);
         drop(q);
         if q_pow2 > 0 {
             numerator <<= q_pow2;
         }
-        eprintln!("    [mem] after numerator: {:.1} MB", get_current_rss_mb());
-        let pi_int = crate::arithmetic::div_dispatch(&numerator, &t);
-        drop(numerator);
+        if crate::search::mem_trace() {
+            eprintln!(
+                "    [mem] after numerator: {:.1} MB (peak so far {:.1} MB)",
+                get_current_rss_mb(),
+                crate::search::get_peak_rss_mb()
+            );
+        }
+        let t_div_only = Instant::now();
+        let pi_int = crate::arithmetic::div_dispatch(numerator, &t);
+        if crate::search::mem_trace() {
+            eprintln!(
+                "    [mem] division alone: {:.3}s (peak so far {:.1} MB)",
+                t_div_only.elapsed().as_secs_f64(),
+                crate::search::get_peak_rss_mb()
+            );
+        }
         pi_int
     };
     let divide_sec = t_divide_start.elapsed().as_secs_f64();
-    eprintln!("    [mem] after divide: {:.1} MB", get_current_rss_mb());
+    if crate::search::mem_trace() {
+        eprintln!("    [mem] after divide: {:.1} MB", get_current_rss_mb());
+    }
     let div_sec = t_div.elapsed().as_secs_f64();
-    eprintln!(
-        "    [div profile] scaled_sqrt: {:.3}s | numerator+divide: {:.3}s",
-        num_sec, divide_sec
-    );
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [div profile] scaled_sqrt: {:.3}s | numerator+divide: {:.3}s",
+            num_sec, divide_sec
+        );
+    }
 
     let pi_nat = Natural::try_from(pi_int)
         .expect("Chudnovsky evaluation produced a negative Pi value (unexpected T sign)");
@@ -181,7 +225,9 @@ pub fn compute_pi_with_sqrt_owned_pow2(
     let raw = radix::to_decimal_string_owned(pi_nat);
     let convert_sec = t_conv.elapsed().as_secs_f64();
     timings.convert_sec = convert_sec;
-    eprintln!("    [mem] after convert: {:.1} MB", get_current_rss_mb());
+    if crate::search::mem_trace() {
+        eprintln!("    [mem] after convert: {:.1} MB", get_current_rss_mb());
+    }
 
     (
         raw,
@@ -237,7 +283,9 @@ pub fn compute_pi_with_sqrt_owned_stream_pow2(
     drop(sink); // close the file handle held by CountingSink
     let convert_sec = t_conv.elapsed().as_secs_f64();
     timings.convert_sec = convert_sec;
-    eprintln!("    [mem] after convert (streamed): {:.1} MB", get_current_rss_mb());
+    if crate::search::mem_trace() {
+        eprintln!("    [mem] after convert (streamed): {:.1} MB", get_current_rss_mb());
+    }
 
     // Truncate to the requested limit, dropping the 10 guard digits.
     let f = File::options().write(true).open(path)?;

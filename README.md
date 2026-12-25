@@ -55,6 +55,8 @@ The optimized binary is produced at `pi-rust/target/release/pi_engine`.
 
 Native hardware vectorization (`-C target-cpu=native` for AVX2/FMA) is automatically enabled via `.cargo/config.toml`. Memory allocation uses the system allocator.
 
+On glibc, the engine tunes the allocator at startup: it caps per-thread malloc arenas at 3 and routes allocations of 128 KiB or more through `mmap`, so large temporary buffers are returned to the OS as soon as they are freed. This keeps peak RSS close to live working-set size (roughly 115 MB at 10M and 444 MB at 50M digits) at a modest page-fault cost on very large runs.
+
 ---
 
 ## Usage & CLI Commands
@@ -70,7 +72,7 @@ Digit counts and chunk sizes accept plain numbers or suffixes: `K`, `M`, `B`,
 computes 1M digits.
 
 ### 1. Compute $\pi$ Digits
-Compute decimal digits of $\pi$ and display progress and stage timings:
+Compute decimal digits of $\pi$ and display a concise summary:
 
 ```bash
 # Compute 10 million digits:
@@ -85,6 +87,14 @@ Compute decimal digits of $\pi$ and display progress and stage timings:
 # Explicitly select the lower-memory Rug/GMP backend:
 ./target/release/pi_engine gmp 50M
 ```
+
+The compute command displays a summary by default. It extracts the displayed
+leading and trailing digits directly from the computed integer, avoiding
+conversion of the intervening digits to text. Set `PI_OUTPUT=path` to write
+the full requested decimal expansion to a file. Setting `PI_RADIX` explicitly
+also runs the selected full converter. Search and benchmark commands continue
+to convert the complete expansion. The displayed trailing digits include the
+internal guard digits, as in previous versions.
 
 ### 2. Search for a Pattern
 Search for an exact numeric sequence within calculated digits:

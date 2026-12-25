@@ -11,7 +11,7 @@ mod sqrt;
 use arithmetic::{combine_owned, combine_par, SplitNode};
 use benchmark::run_benchmark;
 use binary_split::{binary_split_range, binary_split_range_no_p_pow2};
-use pi::{compute_pi_with_sqrt, compute_pi_with_sqrt_owned_pow2, compute_pi_with_sqrt_owned_stream_pow2, verify_reference_digits, KNOWN_FIRST_50_DIGITS};
+use pi::{compute_pi_with_sqrt, compute_pi_natural_pow2, compute_pi_with_sqrt_owned_stream_pow2, verify_reference_digits, KNOWN_FIRST_50_DIGITS};
 use search::{format_suffix, format_surrounding, get_current_rss_mb, get_peak_rss_mb, parse_suffix_number, search_pattern_from};
 use sqrt::sqrt_chudnovsky;
 use std::env;
@@ -115,27 +115,9 @@ fn default_stream_path(digits: usize) -> Option<String> {
     }
 }
 
-fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
+fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
     arithmetic::relax_large_slots_for_small(digits);
     let terms = ((digits as f64) / 14.181647462725477).ceil() as u64 + 1;
-
-    println!("=======================================================");
-    println!("  π Computation Engine (Rust / High-Performance)");
-    println!("=======================================================");
-    println!("Digits to Calc: {}", format_suffix(digits as u64));
-    println!("Chudnovsky Sum: {} terms", format_suffix(terms));
-    println!(
-        "CPU Config    : {} worker threads on {} cores{}",
-        num_workers,
-        cpu_total,
-        if digits >= 1_000_000_000 {
-            " (sqrt sequential at this size: keeps split peak to the tree alone)"
-        } else {
-            " (sqrt overlaps the split)"
-        }
-    );
-    println!("Engine        : Malachite arbitrary precision (system allocator)");
-    println!("=======================================================\n");
 
     let t0 = Instant::now();
     // The sqrt only depends on the precision, so normally compute it on
@@ -151,33 +133,25 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
         None
     } else {
         Some(std::thread::spawn(move || {
-            let t = Instant::now();
-            let value = sqrt_chudnovsky(precision);
-            (value, t.elapsed().as_secs_f64())
+            sqrt_chudnovsky(precision)
         }))
     };
-    let sqrt_note = if sequential_sqrt { "" } else { ", overlapped with split" };
 
     // 1. Binary split
-    print!("[1/4] Calculating {} Chudnovsky terms... ", format_suffix(terms));
-    let _ = io::stdout().flush();
-    let t_split = Instant::now();
     let (tree, q_pow2) = binary_split_range_no_p_pow2(0, terms);
-    let split_sec = t_split.elapsed().as_secs_f64();
-    println!("Done ({:.2}s)", split_sec);
-    eprintln!("    [mem] after split: {:.1} MB", get_current_rss_mb());
+    if crate::search::mem_trace() {
+        eprintln!(
+            "    [mem] after split: {:.1} MB (peak {:.1} MB)",
+            get_current_rss_mb(),
+            get_peak_rss_mb()
+        );
+    }
     crate::search::trim_allocator();
 
     // 2, 3, 4: Sqrt, Division, Radix Conversion
-    print!("[2/4] Integer square root ({} precision)... ", format_suffix(digits as u64));
-    let _ = io::stdout().flush();
-    let (sqrt_val, sqrt_sec) = match sqrt_handle {
+    let sqrt_val = match sqrt_handle {
         Some(handle) => handle.join().expect("sqrt worker thread panicked"),
-        None => {
-            let t = Instant::now();
-            let value = sqrt_chudnovsky(precision);
-            (value, t.elapsed().as_secs_f64())
-        }
+        None => sqrt_chudnovsky(precision),
     };
 
     // Output sink: explicit PI_OUTPUT streams to that file. At >=1B
@@ -198,63 +172,51 @@ fn run_compute_mode(digits: usize, num_workers: usize, cpu_total: usize) {
             "    [output] WARNING: no writable stream file; the full digit string will be held in RAM."
         );
     }
-    let (digit_count, prefix, _timings, raw) = if let Some(ref path) = stream_path {
+    let (digit_count, prefix) = if let Some(ref path) = stream_path {
         // Stream digits straight to file instead of materialising the full
         // string in memory (essential for very large outputs).
-        let (written, prefix, timings) =
-            compute_pi_with_sqrt_owned_stream_pow2(tree, q_pow2, sqrt_val, sqrt_sec, Path::new(path), 64, digits + 1)
+        let (written, prefix, _timings) =
+            compute_pi_with_sqrt_owned_stream_pow2(tree, q_pow2, sqrt_val, 0.0, Path::new(path), 64, digits + 1)
                 .expect("failed to stream pi digits to file");
-        println!("Done ({:.2}s{})", timings.sqrt_sec, sqrt_note);
-        println!("[3/4] High-precision division... Done ({:.2}s)", timings.div_sec);
-        println!("[4/4] Base-10 radix conversion (streamed to {})... Done ({:.2}s)", path, timings.convert_sec);
-        (written, prefix, timings, None)
+        (written, prefix)
     } else {
-        let (raw, timings) = compute_pi_with_sqrt_owned_pow2(tree, q_pow2, sqrt_val, sqrt_sec);
-        println!("Done ({:.2}s{})", timings.sqrt_sec, sqrt_note);
-        println!("[3/4] High-precision division... Done ({:.2}s)", timings.div_sec);
-        println!("[4/4] Base-10 radix conversion... Done ({:.2}s)", timings.convert_sec);
-        let digit_count = raw.len();
-        let prefix = raw[..std::cmp::min(raw.len(), 64)].to_string();
-        (digit_count, prefix, timings, Some(raw))
+        let (value, _timings) = compute_pi_natural_pow2(tree, q_pow2, sqrt_val, 0.0);
+        crate::search::trim_allocator();
+        // An explicit backend selection still exercises the full converter.
+        if env::var_os("PI_RADIX").is_some() {
+            let raw = radix::to_decimal_string_owned(value);
+            (raw.len(), raw[..raw.len().min(50)].to_owned())
+        } else {
+            // Only the leading digits are extracted (needed for the
+            // reference check); the full expansion is never materialised.
+            let (count, prefix, _last) = radix::decimal_summary(value, precision + 1);
+            (count, prefix)
+        }
     };
 
-    let raw_ref = raw.as_deref().unwrap_or("");
-    let is_valid = verify_reference_digits(raw_ref);
-    // When streaming, verify against the captured prefix (first digits).
-    let is_valid = if stream_path.is_some() {
-        let check_len = std::cmp::min(prefix.len(), KNOWN_FIRST_50_DIGITS.len());
-        prefix.as_bytes()[..check_len] == KNOWN_FIRST_50_DIGITS.as_bytes()[..check_len]
-    } else {
-        is_valid
-    };
+    let is_valid = verify_reference_digits(&prefix);
 
     let total_time = t0.elapsed().as_secs_f64();
     let peak_rss = get_peak_rss_mb();
 
+    println!(
+        "π digits       : {} {}",
+        format_suffix(digits as u64),
+        if is_valid { "(verified)" } else { "(CHECK FAILED)" }
+    );
     if let Some(ref path) = stream_path {
-        println!("Digits Written    : {} ({} bytes)", path, digit_count);
+        println!("Digits written : {} ({} bytes)", path, digit_count);
     }
-
-    println!("\n-------------------------------------------------------");
-    println!("Computation Summary:");
-    println!("Status            : {}", if is_valid { "✅ Mathematical Verification Passed" } else { "❌ Check Failed" });
-    let first50 = if stream_path.is_some() { &prefix[..std::cmp::min(prefix.len(), 50)] } else { &raw_ref[..std::cmp::min(raw_ref.len(), 50)] };
-    println!("First 50 Digits   : {}", first50);
-    if !stream_path.is_some() && raw_ref.len() > 60 {
-        let last_10 = &raw_ref[raw_ref.len() - 10..];
-        println!("Last 10 Digits    : ...{}", last_10);
-    }
-    println!("Total Elapsed Time: {:.2}s", total_time);
-    println!("Peak RSS Memory   : {:.1} MB", peak_rss);
-    println!("-------------------------------------------------------\n");
+    println!("Total time     : {:.2}s", total_time);
+    println!("Peak RSS       : {:.1} MB", peak_rss);
 }
 
 fn run_search_mode(
     target: &str,
     max_digits: usize,
     mut chunk_size: usize,
-    num_workers: usize,
-    cpu_total: usize,
+    _num_workers: usize,
+    _cpu_total: usize,
 ) {
     arithmetic::relax_large_slots_for_small(max_digits);
     if chunk_size < 1 {
@@ -277,11 +239,6 @@ fn run_search_mode(
             "(Single-shot mode)".to_string()
         }
     );
-    println!(
-        "CPU Config    : {} worker threads on {} cores (1 core for overlapped sqrt + OS)",
-        num_workers, cpu_total
-    );
-    println!("Engine        : Malachite arbitrary precision (system allocator)");
     println!("=======================================================\n");
 
     // Chance of finding the pattern at least once within the requested digit
@@ -362,18 +319,10 @@ fn run_search_mode(
         // Sqrt depends only on current_limit, so compute it on a spare core
         // while the new chunk's binary split runs.
         let sqrt_handle = std::thread::spawn(move || {
-            let t = std::time::Instant::now();
-            let v = sqrt_chudnovsky(current_limit + 10);
-            (v, t.elapsed().as_secs_f64())
+            sqrt_chudnovsky(current_limit + 10)
         });
 
         // 1. Binary split for new terms range [terms_completed, terms_needed)
-        print!(
-            "  ├─ [1/4] Binary Split (+{} terms)... ",
-            format_suffix(terms_needed - terms_completed)
-        );
-        let _ = io::stdout().flush();
-        let t_split_start = Instant::now();
         let new_tree = binary_split_range(terms_completed, terms_needed);
         accumulated_tree = match (accumulated_tree.take(), spilled_prev) {
             (Some(prev), _) => {
@@ -392,24 +341,14 @@ fn run_search_mode(
             (None, None) => Some(new_tree),
         };
         terms_completed = terms_needed;
-        let split_sec = t_split_start.elapsed().as_secs_f64();
-        println!("Done ({:.2}s)", split_sec);
 
         let active_tree = accumulated_tree.as_ref().unwrap();
 
-        // 2, 3, 4: Compute Pi decimal string
-        print!("  ├─ [2/4] Integer Sqrt ({} precision)... ", format_suffix(current_limit as u64));
-        let _ = io::stdout().flush();
-        let (sqrt_val, sqrt_sec) = sqrt_handle.join().expect("sqrt worker panicked");
-        let (raw, timings) = compute_pi_with_sqrt(active_tree, sqrt_val, sqrt_sec);
-        println!("Done ({:.2}s, overlapped with split)", timings.sqrt_sec);
-
-        println!("  ├─ [3/4] High-Precision Division... Done ({:.2}s)", timings.div_sec);
-        println!("  ├─ [4/4] Base-10 Radix Conversion... Done ({:.2}s)", timings.convert_sec);
+        // 2, 3, 4: Sqrt, division, radix conversion
+        let sqrt_val = sqrt_handle.join().expect("sqrt worker panicked");
+        let (raw, _timings) = compute_pi_with_sqrt(active_tree, sqrt_val, 0.0);
 
         // Pattern Scan
-        print!("  └─ [Search] Pattern Scan for \"{}\"... ", target);
-        let _ = io::stdout().flush();
         let t_search_start = Instant::now();
         let search_res = search_pattern_from(&raw, target, current_limit, previous_limit);
         let search_micros = t_search_start.elapsed().as_secs_f64() * 1000.0;
@@ -494,6 +433,7 @@ fn default_search_chunk_size(target: &str, max_digits: usize) -> usize {
 }
 
 fn main() {
+    search::configure_allocator();
     let mut raw_args: Vec<String> = env::args().skip(1).collect();
 
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
