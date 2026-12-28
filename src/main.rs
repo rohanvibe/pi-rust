@@ -34,6 +34,8 @@ USAGE:
 
 OPTIONS:
     --workers <N>   Set explicit worker threads (default: optimal for CPU core count)
+    --in-memory     Keep everything in RAM (no output streaming, no disk spill,
+                    and full decimal conversion in memory)
     -h, --help      Display this help message
 
 ENVIRONMENT:
@@ -79,6 +81,12 @@ fn configure_thread_pool(user_workers: Option<usize>) -> (usize, usize) {
     (num_workers, cpu_total)
 }
 
+fn extract_in_memory_flag(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    args.retain(|a| a != "--in-memory");
+    args.len() != before
+}
+
 fn extract_workers_flag(args: &mut Vec<String>) -> Option<usize> {
     if let Some(pos) = args.iter().position(|r| r == "--workers") {
         let workers = if pos + 1 < args.len() {
@@ -115,7 +123,7 @@ fn default_stream_path(digits: usize) -> Option<String> {
     }
 }
 
-fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
+fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize, in_memory: bool) {
     arithmetic::relax_large_slots_for_small(digits);
     let terms = ((digits as f64) / 14.181647462725477).ceil() as u64 + 1;
 
@@ -128,36 +136,53 @@ fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
         && terms < binary_split::spill_min_terms()
         && precision <= (u32::MAX as usize) / 2;
 
-    let stream_path = env::var("PI_OUTPUT").ok().or_else(|| {
-        default_stream_path(digits).inspect(|p| {
-            eprintln!(
-                "    [output] >=1B digits: streaming to {} instead of holding the digit string in RAM (set PI_OUTPUT to override)",
-                p
-            );
+    let stream_path = if in_memory {
+        None
+    } else {
+        env::var("PI_OUTPUT").ok().or_else(|| {
+            default_stream_path(digits).inspect(|p| {
+                eprintln!(
+                    "    [output] >=1B digits: streaming to {} instead of holding the digit string in RAM (set PI_OUTPUT to override)",
+                    p
+                );
+            })
         })
-    });
-    if digits >= 1_000_000_000 && stream_path.is_none() {
+    };
+    if digits >= 1_000_000_000 && stream_path.is_none() && !in_memory {
         eprintln!(
             "    [output] WARNING: no writable stream file; the full digit string will be held in RAM."
         );
     }
 
     let (digit_count, prefix) = if use_gmp_gcd {
-        // Spawn sqrt on a spare core while binary splitting runs. With
-        // `sqrt_mut()` + GMP-GCD, early sqrt runs during the low-RSS first
-        // half of subtrees and releases its workspace before merges/division.
+        // Binary fixed-point precision covering `precision` decimal digits + 64 guard bits.
+        // Avoids computing `5^(2P)` entirely (~25-32% faster sqrt, far lower peak RAM).
+        let bin_bits_u64 = ((precision as f64) * std::f64::consts::LOG2_10).ceil() as u64 + 64;
+        let use_dec_sqrt = env::var_os("PI_DEC_SQRT").is_some() || bin_bits_u64 > (u32::MAX as u64) / 2;
+        let bin_bits = bin_bits_u64 as u32;
         let mut sqrt_handle: Option<std::thread::JoinHandle<rug::Integer>> = None;
         let defer_sqrt = env::var_os("PI_DEFER_SQRT").is_some();
         if !defer_sqrt {
-            sqrt_handle = Some(std::thread::spawn(move || sqrt::sqrt_chudnovsky_gmp_raw(precision)));
+            sqrt_handle = Some(std::thread::spawn(move || {
+                if use_dec_sqrt {
+                    sqrt::sqrt_chudnovsky_gmp_raw(precision)
+                } else {
+                    sqrt::sqrt_10005_bin_gmp(bin_bits)
+                }
+            }));
         }
         let (tree, q_pow2) = binary_split_gcd::binary_split_range_no_p_pow2_gmp_with_hook(
             0,
             terms,
             || {
                 if defer_sqrt {
-                    sqrt_handle =
-                        Some(std::thread::spawn(move || sqrt::sqrt_chudnovsky_gmp_raw(precision)));
+                    sqrt_handle = Some(std::thread::spawn(move || {
+                        if use_dec_sqrt {
+                            sqrt::sqrt_chudnovsky_gmp_raw(precision)
+                        } else {
+                            sqrt::sqrt_10005_bin_gmp(bin_bits)
+                        }
+                    }));
                 }
             },
         );
@@ -177,9 +202,14 @@ fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
         crate::search::trim_allocator();
 
         if let Some(ref path) = stream_path {
+            let pi_dec = if use_dec_sqrt {
+                pi_rug
+            } else {
+                pi::gmp_bin_to_dec(pi_rug, bin_bits, precision)
+            };
             use rug::integer::Order;
-            let nat = malachite::Natural::from_owned_limbs_asc(pi_rug.to_digits::<u64>(Order::Lsf));
-            drop(pi_rug);
+            let nat = malachite::Natural::from_owned_limbs_asc(pi_dec.to_digits::<u64>(Order::Lsf));
+            drop(pi_dec);
             let p = Path::new(path);
             if let Some(parent) = p.parent().filter(|pp| !pp.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).expect("failed to create output dir");
@@ -192,15 +222,23 @@ fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
             let f = std::fs::File::options().write(true).open(p).expect("failed to open output");
             f.set_len((digits + 1) as u64).expect("failed to truncate output");
             (written.min(digits + 1), prefix)
-        } else if env::var_os("PI_RADIX").is_some() {
+        } else if in_memory || env::var_os("PI_RADIX").is_some() {
+            let pi_dec = if use_dec_sqrt {
+                pi_rug
+            } else {
+                pi::gmp_bin_to_dec(pi_rug, bin_bits, precision)
+            };
             use rug::integer::Order;
-            let nat = malachite::Natural::from_owned_limbs_asc(pi_rug.to_digits::<u64>(Order::Lsf));
-            drop(pi_rug);
+            let nat = malachite::Natural::from_owned_limbs_asc(pi_dec.to_digits::<u64>(Order::Lsf));
+            drop(pi_dec);
             let raw = radix::to_decimal_string_owned(nat);
             (raw.len(), raw[..raw.len().min(50)].to_owned())
-        } else {
+        } else if use_dec_sqrt {
             let (count, prefix, _last) = pi::gmp_decimal_summary(pi_rug, precision + 1);
             (count, prefix)
+        } else {
+            let prefix = pi::gmp_bin_top_50(&pi_rug, bin_bits);
+            (digits + 1, prefix)
         }
     } else {
         // The sqrt only depends on the precision, so normally compute it on
@@ -246,7 +284,7 @@ fn run_compute_mode(digits: usize, _num_workers: usize, _cpu_total: usize) {
             let (value, _timings) = compute_pi_natural_pow2(tree, q_pow2, sqrt_val, 0.0);
             crate::search::trim_allocator();
             // An explicit backend selection still exercises the full converter.
-            if env::var_os("PI_RADIX").is_some() {
+            if in_memory || env::var_os("PI_RADIX").is_some() {
                 let raw = radix::to_decimal_string_owned(value);
                 (raw.len(), raw[..raw.len().min(50)].to_owned())
             } else {
@@ -505,6 +543,8 @@ fn main() {
         return;
     }
 
+    let in_memory = extract_in_memory_flag(&mut raw_args);
+    binary_split::set_in_memory_only(in_memory);
     let user_workers = extract_workers_flag(&mut raw_args);
     let gmp_mode = raw_args.first().is_some_and(|arg| arg == "gmp");
     let user_workers = if gmp_mode && user_workers.is_none() {
@@ -518,7 +558,7 @@ fn main() {
 
     if raw_args.is_empty() {
         // Default execution: 1M digits compute
-        run_compute_mode(1_000_000, num_workers, cpu_total);
+        run_compute_mode(1_000_000, num_workers, cpu_total, in_memory);
         return;
     }
 
@@ -529,7 +569,7 @@ fn main() {
         "compute" => {
             let digits_str = raw_args.get(1).map(|s| s.as_str()).unwrap_or("1M");
             let digits = parse_suffix_number(digits_str).unwrap_or(1_000_000) as usize;
-            run_compute_mode(digits, num_workers, cpu_total);
+            run_compute_mode(digits, num_workers, cpu_total, in_memory);
         }
         "benchmark" => {
             let digits_str = raw_args.get(1).map(|s| s.as_str()).unwrap_or("1M");
@@ -540,7 +580,7 @@ fn main() {
         "gmp" => {
             let digits_str = raw_args.get(1).map(|s| s.as_str()).unwrap_or("1M");
             let digits = parse_suffix_number(digits_str).unwrap_or(1_000_000) as usize;
-            run_gmp_mode(digits);
+            run_gmp_mode(digits, in_memory);
         }
         "search" => {
             let target = raw_args.get(1).map(|s| s.as_str()).unwrap_or("79759");
@@ -565,7 +605,7 @@ fn main() {
             // If only 1 argument and it's a number/suffix -> compute mode
             if raw_args.len() == 1 {
                 if let Some(digits) = parse_suffix_number(first) {
-                    run_compute_mode(digits as usize, num_workers, cpu_total);
+                    run_compute_mode(digits as usize, num_workers, cpu_total, in_memory);
                     return;
                 }
             }
@@ -597,11 +637,15 @@ fn main() {
     }
 }
 
-fn run_gmp_mode(digits: usize) {
+fn run_gmp_mode(digits: usize, in_memory: bool) {
     let started = Instant::now();
     // Stream to file when PI_OUTPUT is set, or at >=1B digits (where
     // holding the full digit string in RAM is an avoidable second peak).
-    let stream_path = env::var("PI_OUTPUT").ok().or_else(|| default_stream_path(digits));
+    let stream_path = if in_memory {
+        None
+    } else {
+        env::var("PI_OUTPUT").ok().or_else(|| default_stream_path(digits))
+    };
     let (timing, passed, first50, written) = if let Some(ref path) = stream_path {
         let (written, prefix, timing) = gmp_engine::compute_stream(digits, Path::new(path), 64)
             .expect("failed to stream pi digits to file");

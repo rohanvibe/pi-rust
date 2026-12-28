@@ -37,7 +37,20 @@ fn combine_dispatch(left: SplitNode, right: SplitNode, need_p: bool, len: u64) -
 /// spill only on proportionally larger runs, so both the RAM saving and the
 /// runtime cost grow with problem size, where the trade is worth it. Override
 /// with `PI_SPILL_TERMS`.
+static IN_MEMORY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_in_memory_only(enabled: bool) {
+    IN_MEMORY_ONLY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn in_memory_only() -> bool {
+    IN_MEMORY_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn spill_min_terms() -> u64 {
+    if IN_MEMORY_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return u64::MAX;
+    }
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("PI_SPILL_TERMS")

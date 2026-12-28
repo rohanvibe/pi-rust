@@ -169,10 +169,19 @@ pub fn to_decimal_string(n: &Natural) -> String {
         // converter, whose workspace stays bounded at billion-digit scale.
         // `PI_RADIX=pdc2` selects the bounded parallel variant explicitly at
         // any size.
-        _ if (4_000_000..=FAST_RADIX_MAX_BITS).contains(&n.significant_bits()) => {
+        _ if (4_000_000..=radix_fast_max_bits()).contains(&n.significant_bits()) => {
             to_decimal_string_fast_owned(n.clone())
         }
         _ => to_decimal_string_std(n),
+    }
+}
+
+#[inline]
+fn radix_fast_max_bits() -> u64 {
+    if crate::binary_split::in_memory_only() {
+        u64::MAX
+    } else {
+        FAST_RADIX_MAX_BITS
     }
 }
 
@@ -194,7 +203,7 @@ pub fn to_decimal_string_owned(n: Natural) -> String {
             drop(n);
             s
         }
-        _ if (4_000_000..=FAST_RADIX_MAX_BITS).contains(&n.significant_bits()) => {
+        _ if (4_000_000..=radix_fast_max_bits()).contains(&n.significant_bits()) => {
             to_decimal_string_fast_owned(n)
         }
         _ => {

@@ -791,7 +791,7 @@ fn div_mag_reciprocal(num: Vec<u64>, den: Vec<u64>) -> Vec<u64> {
     div_mag_reciprocal_blocked(num, den, block)
 }
 
-fn div_mag_reciprocal_blocked(num: Vec<u64>, den: Vec<u64>, block: usize) -> Vec<u64> {
+pub(crate) fn div_mag_reciprocal_blocked(num: Vec<u64>, den: Vec<u64>, block: usize) -> Vec<u64> {
     let num = trim_limbs(num);
     let den = trim_limbs(den);
     assert!(!den.is_empty(), "division by zero");

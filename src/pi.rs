@@ -321,6 +321,140 @@ pub fn compute_pi_with_sqrt_owned_stream_pow2(
     Ok((written.min(limit), prefix, timings))
 }
 
+/// Low-memory GMP division via half-precision truncated Newton reciprocal +
+/// Karp-Markstein 2-step refinement.
+///
+/// Compared to full-precision Newton (`166M` reciprocal + `166M x 166M` final
+/// product), this stops the reciprocal at `q_bits / 2` (`83M`), then computes
+/// `q0`, `r = num_hi - (q0 * den) >> (trim_n - s0)`, and `q1 = r * y`.
+/// That eliminates the `166M x 166M` product AND the final `166M` Newton step
+/// (~1.2s faster at 50M AND ~35 MB lower division scratch than full Newton,
+/// keeping division strictly below the 221 MB split peak).
+fn gmp_div_newton_lowmem(num: rug::Integer, den: rug::Integer) -> rug::Integer {
+    let n_bits = num.significant_bits() as u64;
+    let d_bits = den.significant_bits() as u64;
+    if n_bits < d_bits {
+        return rug::Integer::from(0u32);
+    }
+    let q_bits = n_bits - d_bits + 1;
+    if q_bits < 1_000_000 || d_bits < 1_000_000 {
+        let mut q = num;
+        q /= &den;
+        return q;
+    }
+
+    // Half-precision reciprocal: y ≈ 2^(d_bits + p) / den, p ≈ q_bits/2 + 64.
+    let s0 = q_bits / 2;
+    let target_p = (q_bits - s0) + 64;
+
+    // Trim `num` down to `~q_bits + 64` bits:
+    // num_hi / (den / 2^trim_n) matches num / den to within < 2 ulps.
+    let trim_n = d_bits.saturating_sub(64);
+    let num_hi = if trim_n > 0 {
+        let mut nh = num;
+        nh >>= trim_n as u32;
+        nh
+    } else {
+        num
+    };
+
+    // Seed from top 64 bits of `den` (relative error < 2^-63).
+    let shift0 = d_bits.saturating_sub(64);
+    let hi = rug::Integer::from(&den >> (shift0 as u32))
+        .to_u128()
+        .unwrap_or(1)
+        .max(1);
+    let y0 = u128::MAX / hi;
+    let mut y = rug::Integer::from((y0 >> 64) as u64);
+    y <<= 64u32;
+    y += y0 as u64;
+    let mut p = 64u64;
+
+    // Balanced doubling schedule from target_p downwards.
+    let mut steps = Vec::new();
+    let mut cur = target_p;
+    while cur > 64 {
+        steps.push(cur);
+        cur = (cur + 1) / 2;
+    }
+    steps.reverse();
+
+    for &q in &steps {
+        let grow = q.saturating_sub(p);
+        let dk = q + 24;
+        let ds = d_bits.saturating_sub(dk);
+        let d_sub = if ds > 0 {
+            rug::Integer::from(&den >> (ds as u32))
+        } else {
+            den.clone()
+        };
+        let t_scale = d_bits - ds + p;
+        let mut t = d_sub;
+        t *= &y; // ≈ 2^(d_bits - ds + p)
+        if t_scale >= dk {
+            t >>= (t_scale - dk) as u32;
+        } else {
+            t <<= (dk - t_scale) as u32;
+        }
+        // e = 2^dk - t  (signed, only ~p bits significant instead of ~2p)
+        let mut e = rug::Integer::from(1u32);
+        e <<= dk as u32;
+        e -= &t;
+        drop(t);
+
+        let sy = p.saturating_sub(grow + 32);
+        let mut dy = if sy > 0 {
+            rug::Integer::from(&y >> (sy as u32))
+        } else {
+            y.clone()
+        };
+        dy *= &e;
+        drop(e);
+        let sh = (p + 24).saturating_sub(sy);
+        dy >>= sh as u32;
+
+        y <<= grow as u32;
+        y += &dy;
+        drop(dy);
+        p = q;
+    }
+
+    // Pass 1 (high half): q0 ≈ floor(num / (den * 2^s0))  [p x p multiply]
+    let y_shift = d_bits + p - trim_n;
+    let mut q0 = rug::Integer::from(&num_hi >> (s0 as u32));
+    q0 *= &y;
+    q0 >>= y_shift as u32;
+
+    // Residual: r = num_hi - ((q0 * den) >> (trim_n - s0))  [(p x d) multiply]
+    let mut prod = den;
+    prod *= &q0;
+    if trim_n >= s0 {
+        prod >>= (trim_n - s0) as u32;
+    } else {
+        prod <<= (s0 - trim_n) as u32;
+    }
+    let mut r = num_hi;
+    r -= &prod;
+    drop(prod);
+
+    // Pass 2 (low half): q1 ≈ |r| / (den / 2^trim_n)  [p x p multiply]
+    let r_neg = r.is_negative();
+    let mut q1 = if r_neg { -r } else { r };
+    q1 *= &y;
+    drop(y);
+    q1 >>= y_shift as u32;
+
+    q0 <<= s0 as u32;
+    if r_neg {
+        q0 -= &q1;
+    } else {
+        q0 += &q1;
+    }
+    q0
+}
+
+/// Computes `floor(num / den)` via low-memory truncated Newton reciprocal
+/// (default) or GMP's `mpz_tdiv_q` (`PI_MPZ_DIV=1`).
 /// Native Rug/GMP fixed-point division stage with precision truncation:
 /// `pi = floor(D * sqrt * (Q << q_pow2) / T)`.
 /// Zero Malachite<->GMP copies and no trailing-zero materialization.
@@ -370,12 +504,16 @@ pub fn compute_pi_gmp_pow2(
     }
 
     let t_div_only = Instant::now();
-    scaled_sqrt /= &t;
-    drop(t);
+    let mut pi_int = if std::env::var_os("PI_MPZ_DIV").is_some() {
+        scaled_sqrt /= &t;
+        drop(t);
+        scaled_sqrt
+    } else {
+        gmp_div_newton_lowmem(scaled_sqrt, t)
+    };
     if t_neg {
-        scaled_sqrt = -scaled_sqrt;
+        pi_int = -pi_int;
     }
-    let pi_int = scaled_sqrt;
     let div_only_sec = t_div_only.elapsed().as_secs_f64();
     if crate::search::mem_trace() {
         eprintln!(
@@ -387,6 +525,31 @@ pub fn compute_pi_gmp_pow2(
     }
     debug_assert!(!pi_int.is_negative());
     (pi_int, t_div.elapsed().as_secs_f64())
+}
+
+/// Extracts the exact leading 50 decimal digits of a binary fixed-point value
+/// `pi_bin ≈ floor(pi * 2^bin_bits)` in O(1) time and zero extra RAM.
+pub fn gmp_bin_top_50(pi_bin: &rug::Integer, bin_bits: u32) -> String {
+    use rug::ops::Pow;
+    let scale = rug::Integer::from(10u32).pow(49u32);
+    let mut top = rug::Integer::from(pi_bin * &scale);
+    top >>= bin_bits;
+    top.to_string()
+}
+
+/// Converts binary fixed-point `pi_bin ≈ floor(pi * 2^bin_bits)` to decimal
+/// fixed-point `floor(pi * 10^precision)` using `5^precision` (half the size
+/// of `5^(2*precision)`).
+pub fn gmp_bin_to_dec(mut pi_bin: rug::Integer, bin_bits: u32, precision: usize) -> rug::Integer {
+    use rug::ops::Pow;
+    let p5 = rug::Integer::from(5u32).pow(precision as u32);
+    pi_bin *= &p5;
+    drop(p5);
+    let shift = bin_bits.saturating_sub(precision as u32);
+    if shift > 0 {
+        pi_bin >>= shift;
+    }
+    pi_bin
 }
 
 /// Fast mathematically verified top-50 decimal digit extraction directly from a

@@ -1042,12 +1042,19 @@ fn gmp_combine(
         q_factors: right_q_factors,
     } = right;
 
+    let t_isect = std::time::Instant::now();
     let (p_factors, q_factors, common) = intersect_and_subtract(left_p_factors, right_q_factors);
+    let isect_us = t_isect.elapsed().as_micros();
 
     let mut left_p = left_value.p;
     let mut right_q = right_value.q;
+    let mut cprod_us = 0u128;
+    let mut divx_us = 0u128;
     if !common.is_empty() {
+        let t_cp = std::time::Instant::now();
         let common = gmp_common_product(common);
+        cprod_us = t_cp.elapsed().as_micros();
+        let t_dx = std::time::Instant::now();
         if parallel {
             rayon::join(
                 || left_p.div_exact_mut(&common),
@@ -1057,9 +1064,10 @@ fn gmp_combine(
             left_p.div_exact_mut(&common);
             right_q.div_exact_mut(&common);
         }
+        divx_us = t_dx.elapsed().as_micros();
         drop(common);
     }
-
+    let t_add = std::time::Instant::now();
     let out_p_factors = if need_p {
         add_factors(&p_factors, &right_p_factors)
     } else {
@@ -1074,11 +1082,13 @@ fn gmp_combine(
         drop(q_factors);
         Vec::new()
     };
+    let add_us = t_add.elapsed().as_micros();
     let left_q = left_value.q;
     let left_t = left_value.t;
     let right_p = right_value.p;
     let right_t = right_value.t;
     let q_pow2 = left_q_pow2 + right_q_pow2;
+    let t_mul = std::time::Instant::now();
 
     // Because GMP's FFT scratch is ~2.5x smaller than Malachite's, we can run
     // the independent products in parallel across cores without spiking peak RSS!
@@ -1121,6 +1131,28 @@ fn gmp_combine(
                 },
             );
             (p, q, tq, pt)
+        } else if !need_q_factors {
+            // Root merge: cap concurrent large GMP multiplies at 2 so root
+            // FFT scratches stay below the subtrees peak.
+            drop(right_p);
+            let rq_ref = &right_q;
+            let (q, tq) = rayon::join(
+                || {
+                    let v = (&left_q * rq_ref).complete();
+                    drop(left_q);
+                    v
+                },
+                || {
+                    let v = (&left_t * rq_ref).complete();
+                    drop(left_t);
+                    v
+                },
+            );
+            drop(right_q);
+            let mut pt = left_p;
+            pt *= &right_t;
+            drop(right_t);
+            (RugInteger::from(1u32), q, tq, pt)
         } else {
             drop(right_p);
             let ((q, tq), pt) = rayon::join(
@@ -1169,6 +1201,17 @@ fn gmp_combine(
         drop(right_t);
         (p, q, tq, pt)
     };
+    let mul_us = t_mul.elapsed().as_micros();
+    if gcd_trace() && !need_q_factors {
+        eprintln!(
+            "[root breakdown] isect={:.3}s cprod={:.3}s div_exact={:.3}s add={:.3}s mul={:.3}s",
+            isect_us as f64 / 1e6,
+            cprod_us as f64 / 1e6,
+            divx_us as f64 / 1e6,
+            add_us as f64 / 1e6,
+            mul_us as f64 / 1e6,
+        );
+    }
     if right_q_pow2 > 0 {
         tq <<= right_q_pow2 as u32;
     }
@@ -1242,10 +1285,46 @@ pub fn binary_split_range_no_p_pow2_gmp(a: u64, b: u64) -> (GmpSplitNode, u64) {
     binary_split_range_no_p_pow2_gmp_with_hook(a, b, || {})
 }
 
-/// Same as [`binary_split_range_no_p_pow2_gmp`], but invokes `after_subtrees`
-/// right after the parallel subtrees finish and `sieve` is freed (before the
-/// merges begin). Used to defer spawning the `sqrt` thread until `subtrees`
-/// releases `sieve` and all 4 cores are free from leaf contention.
+/// Converts an owned Malachite `Natural` to a `rug::Integer` without retaining
+/// the Malachite limb buffer.
+#[inline]
+fn mal_nat_to_rug(n: Natural) -> RugInteger {
+    use rug::integer::Order;
+    let limbs = n.into_limbs_asc();
+    RugInteger::from_digits(&limbs, Order::Lsf)
+}
+
+#[inline]
+fn mal_int_to_rug(v: malachite::Integer) -> RugInteger {
+    use malachite::base::num::arithmetic::traits::{Sign, UnsignedAbs};
+    use rug::ops::NegAssign;
+    let neg = v.sign() == std::cmp::Ordering::Less;
+    let mut r = mal_nat_to_rug(v.unsigned_abs());
+    if neg {
+        r.neg_assign();
+    }
+    r
+}
+
+fn factored_to_gmp(node: FactoredNode) -> GmpFactoredNode {
+    let FactoredNode { value, q_pow2, p_factors, q_factors } = node;
+    let SplitNode { p, q, t } = value;
+    GmpFactoredNode {
+        value: GmpSplitNode {
+            p: mal_nat_to_rug(p),
+            q: mal_nat_to_rug(q),
+            t: mal_int_to_rug(t),
+        },
+        q_pow2,
+        p_factors,
+        q_factors,
+    }
+}
+
+/// Native Rug/GMP Chudnovsky binary split with prime-factor cancellation and
+/// odd-Q `q_pow2` tracking. Uses Malachite's faster AVX2 NTT for the small
+/// parallel subtrees (low scratch) and switches to GMP's 2.1x-scratch engine
+/// for the large merges.
 pub fn binary_split_range_no_p_pow2_gmp_with_hook<F: FnOnce()>(
     a: u64,
     b: u64,
@@ -1262,7 +1341,7 @@ pub fn binary_split_range_no_p_pow2_gmp_with_hook<F: FnOnce()>(
     let sieve = Sieve::new(max_value, factor_bound);
     if gcd_trace() {
         eprintln!(
-            "[gmp gcd] sieve={:.2}s max={} bound={}",
+            "[hybrid gcd] sieve={:.2}s max={} bound={}",
             t_sieve.elapsed().as_secs_f64(),
             max_value,
             factor_bound
@@ -1271,10 +1350,11 @@ pub fn binary_split_range_no_p_pow2_gmp_with_hook<F: FnOnce()>(
 
     let len = b.saturating_sub(a);
     if len <= 32_768 {
-        let node = gmp_split(a, b, false, &sieve);
+        let node = split(a, b, false, &sieve);
         drop(sieve);
         after_subtrees();
-        return (node.value, node.q_pow2);
+        let g = factored_to_gmp(node);
+        return (g.value, g.q_pow2);
     }
 
     let num_chunks = std::env::var("PI_GCD_CHUNKS")
@@ -1290,14 +1370,26 @@ pub fn binary_split_range_no_p_pow2_gmp_with_hook<F: FnOnce()>(
             ranges.push((start, end, i + 1 < num_chunks));
         }
     }
+    // Default to native GMP subtrees (zero representation conversion, 2.1x scratch).
+    let use_mal_subtrees = std::env::var_os("PI_MAL_SUBTREES").is_some();
     let t_sub = std::time::Instant::now();
-    let subtrees: Vec<(GmpFactoredNode, bool, u64)> = ranges
-        .into_par_iter()
-        .map(|(start, end, need_p)| (gmp_split(start, end, need_p, &sieve), need_p, end - start))
-        .collect();
+    let subtrees: Vec<(GmpFactoredNode, bool, u64)> = if !use_mal_subtrees {
+        ranges
+            .into_par_iter()
+            .map(|(start, end, need_p)| (gmp_split(start, end, need_p, &sieve), need_p, end - start))
+            .collect()
+    } else {
+        ranges
+            .into_par_iter()
+            .map(|(start, end, need_p)| {
+                let n = split(start, end, need_p, &sieve);
+                (factored_to_gmp(n), need_p, end - start)
+            })
+            .collect()
+    };
     if gcd_trace() {
         eprintln!(
-            "[gmp gcd] subtrees={:.2}s rss={:.1}MB peak={:.1}MB",
+            "[hybrid gcd] subtrees={:.2}s rss={:.1}MB peak={:.1}MB",
             t_sub.elapsed().as_secs_f64(),
             crate::search::get_current_rss_mb(),
             crate::search::get_peak_rss_mb()
@@ -1311,7 +1403,7 @@ pub fn binary_split_range_no_p_pow2_gmp_with_hook<F: FnOnce()>(
     let res = gmp_merge_subtrees(subtrees, false, true);
     if gcd_trace() {
         eprintln!(
-            "[gmp gcd] merge={:.2}s rss={:.1}MB peak={:.1}MB",
+            "[hybrid gcd] merge={:.2}s rss={:.1}MB peak={:.1}MB",
             t_merge.elapsed().as_secs_f64(),
             crate::search::get_current_rss_mb(),
             crate::search::get_peak_rss_mb()
