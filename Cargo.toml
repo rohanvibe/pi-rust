@@ -4,6 +4,11 @@ version = "2.0.0"
 edition = "2021"
 authors = ["Rohan"]
 description = "High-performance standalone arbitrary-precision Pi calculator and digit search engine"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/rohanvibe/pi-rust"
+keywords = ["pi", "chudnovsky", "arbitrary-precision", "math", "bigint"]
+categories = ["command-line-utilities", "mathematics"]
 
 [dependencies]
 malachite = "0.14"

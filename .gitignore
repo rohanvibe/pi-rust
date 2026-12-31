@@ -1,2 +1,6 @@
 /target/
 kaggle/target/
+.pi_spill/
+.agents/
+skills-lock.json
+pi_*_digits.txt
